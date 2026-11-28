@@ -1704,6 +1704,65 @@ def format_combined_payment_reminder(periods):
     return "\n".join(lines)
 
 
+def format_named_overdue_payment_reminders(
+    period_payment_states,
+    members,
+    membership_plans,
+):
+    """Build a named overdue list without exposing payment or account details."""
+    if not isinstance(period_payment_states, dict) or not isinstance(members, dict):
+        return None
+
+    lines = ["💳 Pagos de membresía pendientes:"]
+    for period, period_state in sorted(period_payment_states.items()):
+        payment_records = (
+            period_state.get("members", {})
+            if isinstance(period_state, dict)
+            else {}
+        )
+        if not isinstance(payment_records, dict):
+            continue
+
+        overdue_members = []
+        for member_id, member in members.items():
+            if not isinstance(member, dict) or not member.get("active", True):
+                continue
+            payment_record = payment_records.get(str(member_id))
+            if not isinstance(payment_record, dict):
+                continue
+            if payment_record.get("status") == "paid":
+                continue
+
+            member_name = str(member.get("name", "")).strip()
+            if not member_name:
+                continue
+            plan_key = normalize_membership_plan(member.get("membership_plan"))
+            plan = membership_plans.get(plan_key, {}) if isinstance(
+                membership_plans, dict
+            ) else {}
+            if plan_key:
+                membership_type = str(
+                    plan.get("name", plan_key.replace("_", " "))
+                    if isinstance(plan, dict)
+                    else plan_key.replace("_", " ")
+                ).strip()
+            else:
+                membership_type = "Plan no configurado"
+            overdue_members.append((member_name, membership_type))
+
+        if not overdue_members:
+            continue
+
+        lines.extend(["", f"{format_payment_period(period)}:"])
+        for member_name, membership_type in sorted(
+            overdue_members,
+            key=lambda member: member[0].casefold(),
+        ):
+            lines.append(f"• {member_name} — {membership_type}")
+
+    return "\n".join(lines) if len(lines) > 1 else None
+
+
 def format_combined_personal_payment_reminder(
     member_name,
     periods,
