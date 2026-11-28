@@ -1477,6 +1477,39 @@ def get_payment_reminder_schedule(now=None, reminder_hour=9):
     }
 
 
+def get_named_overdue_reminder_stage(period, now=None, reminder_hour=9):
+    """Return the named overdue reminder stage due for a billing period today."""
+    community_timezone = get_community_timezone()
+    current_time = now or datetime.now(community_timezone)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=community_timezone)
+    local_time = current_time.astimezone(community_timezone)
+    if local_time.hour < reminder_hour:
+        return None
+
+    try:
+        period_start = datetime.strptime(f"{period}-01", "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+    first_overdue_day = period_start + timedelta(days=5)
+    overdue_day = (local_time.date() - first_overdue_day).days
+    if overdue_day < 0:
+        return None
+
+    overdue_week, day_in_week = divmod(overdue_day, 7)
+    reminder_offsets = {
+        0: (0,),
+        1: (0, 4),
+        2: (0, 3, 6),
+    }.get(overdue_week, (0, 3, 6))
+    if day_in_week not in reminder_offsets:
+        return None
+
+    reminder_number = reminder_offsets.index(day_in_week) + 1
+    return f"named_overdue_week_{overdue_week + 1}_{reminder_number}"
+
+
 def get_overlapping_payment_reminder_schedule(
     now=None,
     reminder_hour=9,
