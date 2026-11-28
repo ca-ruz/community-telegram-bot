@@ -2048,9 +2048,17 @@ async def _check_multi_period_payment_reminders(context, config, state, now, pol
         else set()
     )
     public_entries = []
+    named_overdue_reminders_enabled = config.get(
+        "PAYMENT_NAMED_OVERDUE_REMINDERS_ENABLED"
+    ) is True
     for schedule in schedules:
         public_stage = schedule.get("public_stage")
         if not public_stage:
+            continue
+        if named_overdue_reminders_enabled and (
+            public_stage in {"overdue_5d", "overdue_rollover"}
+            or str(public_stage).startswith("week_")
+        ):
             continue
         period = schedule["period"]
         period_state = period_states[period]
@@ -2068,7 +2076,36 @@ async def _check_multi_period_payment_reminders(context, config, state, now, pol
             "key": public_key,
             "period_state": period_state,
             "group_reminders": public_group_reminders,
+            "named": False,
         })
+
+    if named_overdue_reminders_enabled:
+        for period, period_state in sorted(
+            payment_state.get("periods", {}).items()
+        ):
+            named_stage = get_named_overdue_reminder_stage(
+                period,
+                now,
+                config.get("PAYMENT_REMINDER_HOUR", 9),
+            )
+            if not named_stage or not isinstance(period_state, dict):
+                continue
+            public_reminders = period_state.setdefault("public_reminders_sent", {})
+            public_group_reminders = period_state.setdefault(
+                "public_reminder_groups_sent",
+                {},
+            )
+            public_key = f"{period}:{named_stage}"
+            if public_key in public_reminders:
+                continue
+            public_entries.append({
+                "period": period,
+                "stage": named_stage,
+                "key": public_key,
+                "period_state": period_state,
+                "group_reminders": public_group_reminders,
+                "named": True,
+            })
 
     if payment_group_ids and public_entries:
         for group_id in sorted(payment_group_ids):
@@ -2082,30 +2119,60 @@ async def _check_multi_period_payment_reminders(context, config, state, now, pol
             if not pending_entries:
                 continue
 
-            try:
-                await context.bot.send_message(
-                    chat_id=group_id,
-                    text=format_combined_payment_reminder([
+            for named, matching_entries in (
+                (False, [entry for entry in pending_entries if not entry["named"]]),
+                (True, [entry for entry in pending_entries if entry["named"]]),
+            ):
+                if not matching_entries:
+                    continue
+                if named:
+                    matching_entries = [
+                        entry
+                        for entry in matching_entries
+                        if format_named_overdue_payment_reminders(
+                            {entry["period"]: entry["period_state"]},
+                            state.get("members", {}),
+                            state.get("membership_plans", {}),
+                        )
+                    ]
+                    if not matching_entries:
+                        continue
+                    message = format_named_overdue_payment_reminders(
+                        {
+                            entry["period"]: entry["period_state"]
+                            for entry in matching_entries
+                        },
+                        state.get("members", {}),
+                        state.get("membership_plans", {}),
+                    )
+                else:
+                    message = format_combined_payment_reminder([
                         (entry["period"], entry["stage"])
-                        for entry in pending_entries
-                    ]),
-                )
-            except Exception as error:
-                public_error = error
-                logger.exception(
-                    "Failed to send combined payment reminder to group %s.",
-                    group_id,
-                )
-                continue
+                        for entry in matching_entries
+                    ])
 
-            for entry in pending_entries:
-                sent_group_ids = entry["group_reminders"].setdefault(
-                    entry["key"],
-                    [],
-                )
-                if group_id not in sent_group_ids:
-                    sent_group_ids.append(group_id)
-                state_changed = True
+                try:
+                    await context.bot.send_message(
+                        chat_id=group_id,
+                        text=message,
+                    )
+                except Exception as error:
+                    public_error = error
+                    logger.exception(
+                        "Failed to send %s payment reminder to group %s.",
+                        "named overdue" if named else "combined",
+                        group_id,
+                    )
+                    continue
+
+                for entry in matching_entries:
+                    sent_group_ids = entry["group_reminders"].setdefault(
+                        entry["key"],
+                        [],
+                    )
+                    if group_id not in sent_group_ids:
+                        sent_group_ids.append(group_id)
+                    state_changed = True
 
         for entry in public_entries:
             sent_group_ids = set(entry["group_reminders"].get(entry["key"], []))
