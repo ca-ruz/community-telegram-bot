@@ -21,7 +21,9 @@ from core.membership_payments import (
     current_billing_period,
     build_multi_period_payment_state,
     ensure_payment_period,
+    format_named_overdue_payment_reminders,
     get_payment_admin_role,
+    get_named_overdue_reminder_stage,
     get_overlapping_payment_reminder_schedule,
     get_payment_reminder_schedule,
     get_payment_reminder_stage,
@@ -237,6 +239,121 @@ def test_payment_reminder_schedule_waits_until_the_configured_hour():
 
 
 @pytest.mark.parametrize(
+    ("local_time", "expected_stage"),
+    [
+        ("2026-11-05T09:00:00", None),
+        ("2026-11-06T09:00:00", "named_overdue_week_1_1"),
+        ("2026-11-12T09:00:00", None),
+        ("2026-11-13T09:00:00", "named_overdue_week_2_1"),
+        ("2026-11-17T09:00:00", "named_overdue_week_2_2"),
+        ("2026-11-20T09:00:00", "named_overdue_week_3_1"),
+        ("2026-11-23T09:00:00", "named_overdue_week_3_2"),
+        ("2026-11-26T09:00:00", "named_overdue_week_3_3"),
+        ("2026-11-27T09:00:00", "named_overdue_week_4_1"),
+        ("2026-11-30T09:00:00", "named_overdue_week_4_2"),
+        ("2026-12-03T09:00:00", "named_overdue_week_4_3"),
+        ("2026-12-04T09:00:00", "named_overdue_week_5_1"),
+    ],
+)
+def test_named_overdue_reminder_cadence_uses_rolling_week_windows(
+    local_time,
+    expected_stage,
+):
+    """Named reminders follow the grace period and spaced seven-day windows."""
+    reminder_time = datetime.fromisoformat(local_time).replace(
+        tzinfo=PAYMENT_TIMEZONE
+    )
+
+    assert get_named_overdue_reminder_stage(
+        "2026-11",
+        reminder_time,
+    ) == expected_stage
+
+
+def test_named_overdue_reminder_cadence_respects_hour_and_invalid_period():
+    """Named reminders use local time and ignore invalid billing period keys."""
+    assert get_named_overdue_reminder_stage(
+        "2026-11",
+        datetime(2026, 11, 6, 8, 59, tzinfo=PAYMENT_TIMEZONE),
+    ) is None
+    assert get_named_overdue_reminder_stage(
+        "not-a-period",
+        datetime(2026, 11, 6, 9, 0, tzinfo=PAYMENT_TIMEZONE),
+    ) is None
+
+
+def test_named_overdue_formatter_shows_only_active_unpaid_names_and_plan_types():
+    """Named lists are period-specific and exclude private payment details."""
+    members = {
+        "member-001": build_member("Beto", 101, "coworking"),
+        "member-002": build_member("Ana", 102, "private_office"),
+        "member-003": {
+            **build_member("Inactive", 103, "coworking"),
+            "active": False,
+        },
+    }
+    period_states = {
+        "2026-11": {
+            "members": {
+                "member-001": {
+                    "status": "unpaid",
+                    "amount_msat": 80282712,
+                    "payment_note": "private note",
+                    "payment_hash": "private-hash",
+                    "invoice": "private-invoice",
+                },
+                "member-002": {"status": "paid"},
+                "member-003": {"status": "unpaid"},
+            },
+        },
+        "2026-12": {
+            "members": {
+                "member-001": {"status": "paid"},
+                "member-002": {"status": "unpaid"},
+            },
+        },
+    }
+    plans = {
+        "coworking": {"name": "Coworking"},
+        "private_office": {"name": "Private office"},
+    }
+
+    message = format_named_overdue_payment_reminders(
+        period_states,
+        members,
+        plans,
+    )
+
+    assert "noviembre de 2026:\n• Beto — Coworking" in message
+    assert "diciembre de 2026:\n• Ana — Private office" in message
+    assert "Ana" not in message.split("noviembre de 2026:", 1)[1].split(
+        "diciembre de 2026:", 1
+    )[0]
+    assert "Inactive" not in message
+    for private_value in (
+        "member-001",
+        "101",
+        "80282712",
+        "private note",
+        "private-hash",
+        "private-invoice",
+    ):
+        assert private_value not in message
+
+
+def test_named_overdue_formatter_returns_none_when_everyone_is_paid():
+    """The scheduler can skip a public message when no member is overdue."""
+    members = {"member-001": build_member("Beto", 101, "coworking")}
+    period_states = {"2026-11": {"members": {"member-001": {"status": "paid"}}}}
+
+    assert format_named_overdue_payment_reminders(
+        period_states,
+        members,
+        {"coworking": {"name": "Coworking"}},
+    ) is None
+
+
+@pytest.mark.parametrize(
     ("day", "personal_stage", "public_stage"),
     [
         (1, "first_day", "first_day"),
@@ -402,6 +519,226 @@ def test_first_day_combines_current_and_previous_period_reminders(tmp_path):
         "public_reminders_sent"
     ]
     assert "2026-11:first_day" in periods["2026-11"]["public_reminders_sent"]
+
+
+def test_named_overdue_reminders_default_to_anonymous_and_preserve_dedup(tmp_path):
+    """Unset named mode keeps the existing anonymous overdue notice."""
+    bot = SimpleNamespace(send_message=AsyncMock())
+    member = build_member("Beto", 101, "coworking")
+    state = {
+        "members": {"member-001": member},
+        "notification_preferences": {"101": {"payments": False}},
+        "payment_state": build_multi_period_payment_state(
+            {"member-001": member},
+            ["2026-11"],
+        ),
+    }
+    config = {
+        "MEMBERS_GROUP_ID": -100123,
+        "PAYMENT_REMINDER_HOUR": 9,
+        "PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json"),
+    }
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=PAYMENT_TIMEZONE)
+
+    asyncio.run(check_payment_reminders(SimpleNamespace(bot=bot), config, state, now))
+    asyncio.run(check_payment_reminders(SimpleNamespace(bot=bot), config, state, now))
+
+    assert bot.send_message.await_count == 1
+    reminder_text = bot.send_message.await_args.kwargs["text"]
+    assert bot.send_message.await_args.kwargs["chat_id"] == -100123
+    assert "Beto" not in reminder_text
+    assert "tiene pagos pendientes" in reminder_text
+    assert "2026-11:week_1_1" in state["payment_state"]["periods"]["2026-11"][
+        "public_reminders_sent"
+    ]
+
+
+def test_named_overdue_reminder_ignores_member_dm_preference_and_replaces_anonymous(
+    tmp_path,
+):
+    """Named reminders list overdue members even when private alerts are off."""
+    bot = SimpleNamespace(send_message=AsyncMock())
+    member = build_member("Beto", 101, "coworking")
+    state = {
+        "members": {"member-001": member},
+        "notification_preferences": {"101": {"payments": False}},
+        "membership_plans": {"coworking": {"name": "Coworking"}},
+        "payment_state": build_multi_period_payment_state(
+            {"member-001": member},
+            ["2026-11"],
+        ),
+    }
+    config = {
+        "MEMBERS_GROUP_ID": -100123,
+        "PAYMENT_NAMED_OVERDUE_REMINDERS_ENABLED": True,
+        "PAYMENT_REMINDER_HOUR": 9,
+        "PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json"),
+    }
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=PAYMENT_TIMEZONE)
+    context = SimpleNamespace(bot=bot)
+
+    asyncio.run(check_payment_reminders(context, config, state, now))
+    asyncio.run(check_payment_reminders(context, config, state, now))
+
+    assert bot.send_message.await_count == 1
+    assert bot.send_message.await_args.kwargs["chat_id"] == -100123
+    reminder_text = bot.send_message.await_args.kwargs["text"]
+    assert "Beto — Coworking" in reminder_text
+    assert "hay pagos de membresía pendientes de noviembre" not in reminder_text
+    assert "2026-11:named_overdue_week_1_1" in state["payment_state"]["periods"][
+        "2026-11"
+    ]["public_reminders_sent"]
+
+
+def test_named_overdue_reminders_combine_due_periods_in_one_group_message(tmp_path):
+    """Simultaneously due billing periods appear in one named group message."""
+    bot = SimpleNamespace(send_message=AsyncMock())
+    member = build_member("Ada", 101, "coworking")
+    state = {
+        "members": {"member-001": member},
+        "notification_preferences": {"101": {"payments": False}},
+        "membership_plans": {"coworking": {"name": "Coworking"}},
+        "payment_state": build_multi_period_payment_state(
+            {"member-001": member},
+            ["2026-01", "2026-02"],
+        ),
+    }
+    config = {
+        "MEMBERS_GROUP_ID": -100123,
+        "PAYMENT_NAMED_OVERDUE_REMINDERS_ENABLED": True,
+        "PAYMENT_REMINDER_HOUR": 9,
+        "PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json"),
+    }
+
+    asyncio.run(
+        check_payment_reminders(
+            SimpleNamespace(bot=bot),
+            config,
+            state,
+            datetime(2026, 2, 6, 10, 0, tzinfo=PAYMENT_TIMEZONE),
+        )
+    )
+
+    assert bot.send_message.await_count == 1
+    reminder_text = bot.send_message.await_args.kwargs["text"]
+    assert "enero de 2026" in reminder_text
+    assert "febrero de 2026" in reminder_text
+    assert reminder_text.count("Ada — Coworking") == 2
+
+
+def test_named_overdue_reminders_use_payment_groups_and_retry_failed_groups(tmp_path):
+    """Named lists target payment groups and retry only groups not yet sent."""
+    bot = SimpleNamespace(
+        send_message=AsyncMock(side_effect=[None, RuntimeError("network"), None])
+    )
+    member = build_member("Ada", 101, "coworking")
+    state = {
+        "members": {"member-001": member},
+        "notification_preferences": {"101": {"payments": False}},
+        "membership_plans": {"coworking": {"name": "Coworking"}},
+        "group_notification_categories": {
+            "events": [-300],
+            "payments": [-100, -200],
+            "coworking": [],
+        },
+        "payment_state": build_multi_period_payment_state(
+            {"member-001": member},
+            ["2026-11"],
+        ),
+    }
+    config = {
+        "PAYMENT_NAMED_OVERDUE_REMINDERS_ENABLED": True,
+        "PAYMENT_REMINDER_HOUR": 9,
+        "PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json"),
+    }
+    context = SimpleNamespace(bot=bot)
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=PAYMENT_TIMEZONE)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(check_payment_reminders(context, config, state, now))
+    asyncio.run(check_payment_reminders(context, config, state, now))
+
+    assert [call.kwargs["chat_id"] for call in bot.send_message.await_args_list] == [
+        -200,
+        -100,
+        -100,
+    ]
+    assert all("Ada — Coworking" in call.kwargs["text"] for call in bot.send_message.await_args_list)
+    assert state["payment_state"]["periods"]["2026-11"][
+        "public_reminder_groups_sent"
+    ]["2026-11:named_overdue_week_1_1"] == [-200, -100]
+
+
+def test_named_overdue_setting_keeps_first_day_anonymous_notice(tmp_path):
+    """Enabling names does not change first-day reminders or expose names then."""
+    bot = SimpleNamespace(send_message=AsyncMock())
+    member = build_member("Beto", 101, "coworking")
+    state = {
+        "members": {"member-001": member},
+        "notification_preferences": {"101": {"payments": False}},
+        "payment_state": build_multi_period_payment_state(
+            {"member-001": member},
+            ["2026-10", "2026-11"],
+        ),
+    }
+    config = {
+        "MEMBERS_GROUP_ID": -100123,
+        "PAYMENT_NAMED_OVERDUE_REMINDERS_ENABLED": True,
+        "PAYMENT_REMINDER_HOUR": 9,
+        "PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json"),
+    }
+
+    asyncio.run(
+        check_payment_reminders(
+            SimpleNamespace(bot=bot),
+            config,
+            state,
+            datetime(2026, 11, 1, 10, 0, tzinfo=PAYMENT_TIMEZONE),
+        )
+    )
+
+    assert bot.send_message.await_count == 1
+    reminder_text = bot.send_message.await_args.kwargs["text"]
+    assert "noviembre de 2026: comienza hoy" in reminder_text
+    assert "octubre de 2026" not in reminder_text
+    assert "Beto" not in reminder_text
+
+
+def test_named_overdue_setting_sends_nothing_when_no_members_are_unpaid(tmp_path):
+    """An empty named list is neither sent nor recorded as a delivered reminder."""
+    bot = SimpleNamespace(send_message=AsyncMock())
+    member = build_member("Beto", 101, "coworking")
+    payment_state = build_multi_period_payment_state(
+        {"member-001": member},
+        ["2026-11"],
+    )
+    payment_state["periods"]["2026-11"]["members"]["member-001"][
+        "status"
+    ] = "paid"
+    state = {
+        "members": {"member-001": member},
+        "payment_state": payment_state,
+    }
+    config = {
+        "MEMBERS_GROUP_ID": -100123,
+        "PAYMENT_NAMED_OVERDUE_REMINDERS_ENABLED": True,
+        "PAYMENT_REMINDER_HOUR": 9,
+        "PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json"),
+    }
+
+    asyncio.run(
+        check_payment_reminders(
+            SimpleNamespace(bot=bot),
+            config,
+            state,
+            datetime(2026, 11, 6, 10, 0, tzinfo=PAYMENT_TIMEZONE),
+        )
+    )
+
+    assert bot.send_message.await_count == 0
+    assert state["payment_state"]["periods"]["2026-11"][
+        "public_reminders_sent"
+    ] == {}
 
 
 def test_paid_previous_period_is_excluded_from_combined_private_reminder(tmp_path):

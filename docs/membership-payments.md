@@ -20,6 +20,7 @@ ENABLE_PAYMENT_REMINDERS=true
 PAYMENT_DELIVERY_MODE=off
 PAYMENT_PILOT_MEMBER_IDS=
 PAYMENT_VERIFICATION_ENABLED=false
+PAYMENT_NAMED_OVERDUE_REMINDERS_ENABLED=false
 PAYMENT_NWC_URI=
 PAYMENT_EXCHANGE_RATE_URL=https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=mxn
 PAYMENT_EXCHANGE_RATE_CACHE_FILE=data/payment_exchange_rate.json
@@ -32,10 +33,10 @@ PAYMENT_VERIFICATION_POLL_INTERVAL_SECONDS=300
 ```
 
 `TELEGRAM_ADMIN_ID` is the primary administrator. That account and
-`PAYMENT_ADMIN_ID` may manage payment records. `MEMBERS_GROUP_ID` is the one
-Telegram group that receives anonymous public payment reminders. It is not the
-same as the general broadcast-group list. Replace `0` with your group's
-numeric Telegram chat ID before enabling public payment reminders.
+`PAYMENT_ADMIN_ID` may manage payment records. `MEMBERS_GROUP_ID` is the
+fallback Telegram group for payment reminders when category-based group routing
+has not been configured. Replace `0` with your group's numeric Telegram chat ID
+before enabling public payment reminders.
 
 The reminder hour uses `COMMUNITY_TIMEZONE` (default `America/Mexico_City`).
 Billing-period keys continue to use UTC. The payment and member JSON files are
@@ -352,8 +353,22 @@ Users control payment notifications through `/suscripciones`. Disabling the
 payment category prevents personal payment DMs; it does not remove the user
 from the administrator's roster or change their payment status.
 
-The public group receives only an anonymous reminder. Do not put names,
-Telegram IDs, payment amounts, or payment notes in public reminder text.
+By default, public overdue reminders are anonymous. Set
+`PAYMENT_NAMED_OVERDUE_REMINDERS_ENABLED=true` to replace anonymous overdue
+reminders with a list of active unpaid members and their membership types in
+configured payment groups. This is an operator-controlled setting, not a
+member preference. Named messages do not depend on members' private payment-DM
+preferences. They never include amounts, Telegram IDs, invoice/QR details, or
+payment notes. Anonymous advance and first-day notices remain unchanged.
+
+Named overdue reminders begin after the five-day grace period and use rolling
+seven-day windows anchored to billing-period day 6: one reminder on day 6; two
+on days 13 and 17; three on days 20, 23, and 26; then three spaced reminders
+per seven-day window (for example, days 27, 30, and 33). Empty overdue lists
+are not sent. Named reminders require `PAYMENT_DELIVERY_MODE=full`,
+`PAYMENT_GROUP_BROADCASTS_ENABLED=true`, and at least one configured payment
+group. Invoice and QR delivery remains private and is not changed by this
+setting.
 
 ## Updating a Running Installation
 
