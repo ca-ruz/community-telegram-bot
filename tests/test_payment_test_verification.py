@@ -205,10 +205,10 @@ def test_archived_recheck_does_not_confirm_pending_or_invalid_proof(
     assert state["payment_test_state"]["active_invoice"]["state"] == "pending"
 
 
-def test_archived_recheck_accepts_timestamp_only_wallet_settlement(
+def test_archived_recheck_keeps_missing_wallet_state_unmatched(
     monkeypatch, tmp_path
 ):
-    """A wallet omitting optional state can still prove an archived payment."""
+    """A timestamp and preimage cannot settle an archived test without state."""
     monkeypatch.setattr(
         membership_payments,
         "NwcInvoiceClient",
@@ -220,8 +220,8 @@ def test_archived_recheck_accepts_timestamp_only_wallet_settlement(
 
     assert asyncio.run(membership_payments.recheck_archived_payment_test_invoice(
         _config(tmp_path), state, "test-001"
-    )) == "settled"
-    assert state["payment_test_state"]["history"][0]["state"] == "settled"
+    )) == "unmatched"
+    assert state["payment_test_state"]["history"][0]["state"] != "settled"
 
 
 def test_archived_recheck_rejects_wrong_amount(monkeypatch, tmp_path):
@@ -339,10 +339,10 @@ def test_unmatched_test_rechecks_settlement_without_timestamp(
     assert TEST_PAYMENT_PREIMAGE not in caplog.text
 
 
-def test_unmatched_test_recovers_from_wallet_response_without_state(
+def test_unmatched_test_stays_unmatched_without_explicit_wallet_state(
     monkeypatch, tmp_path
 ):
-    """A paid test is recognized even when raw NWC omits optional state."""
+    """A settled-looking response without raw state cannot settle a test."""
     monkeypatch.setattr(
         membership_payments,
         "NwcInvoiceClient",
@@ -368,9 +368,9 @@ def test_unmatched_test_recovers_from_wallet_response_without_state(
         )
     )
 
-    assert result == {"checked": 1, "settled": 1, "failed": 0}
-    assert state["payment_test_state"]["active_invoice"]["state"] == "settled"
-    assert context.bot.send_message.await_count == 1
+    assert result == {"checked": 1, "settled": 0, "failed": 0}
+    assert state["payment_test_state"]["active_invoice"]["state"] == "unmatched"
+    assert context.bot.send_message.await_count == 0
 
 
 def test_pending_test_invoice_records_last_check_without_notification(
@@ -434,10 +434,10 @@ def test_pending_wallet_preimage_cannot_confirm_payment_test(monkeypatch, tmp_pa
     assert context.bot.send_message.await_count == 0
 
 
-def test_missing_wallet_state_without_timestamp_keeps_test_pending(
+def test_missing_wallet_state_without_timestamp_keeps_test_unmatched(
     monkeypatch, tmp_path
 ):
-    """An unpaid wallet's omitted state must stay retryable, not unmatched."""
+    """An omitted state stays unresolved and retryable, never inferred pending."""
     monkeypatch.setattr(
         membership_payments,
         "NwcInvoiceClient",
@@ -458,7 +458,7 @@ def test_missing_wallet_state_without_timestamp_keeps_test_pending(
     )
 
     assert result == {"checked": 1, "settled": 0, "failed": 0}
-    assert state["payment_test_state"]["active_invoice"]["state"] == "pending"
+    assert state["payment_test_state"]["active_invoice"]["state"] == "unmatched"
     assert context.bot.send_message.await_count == 0
 
 

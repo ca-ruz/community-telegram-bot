@@ -116,8 +116,9 @@ Both commands preserve the test history and affect only the isolated payment
 test state.
 
 Before paying, leave the invoice unpaid through at least two verification
-polls and check `/paymenttest status` again. It must still be pending. If the
-bot reports it as paid, stop the test and do not enable production payment
+polls and check `/paymenttest status` again. It must remain unpaid; an
+unresolved status is expected when the wallet omits its state. If the bot
+reports it as paid, stop the test and do not enable production payment
 verification.
 
 Then copy or scan the Lightning invoice using a wallet connected to the
@@ -128,17 +129,18 @@ detected within about one or two minutes after the payment is confirmed.
 
 The bot should send a private confirmation after settlement.
 
-The confirmation is sent only when the raw wallet lookup matches the tracked
-payment hash, returns a payment preimage whose SHA-256 matches the hash, and
-reports either `state=settled` or a positive `settled_at` when `state` is
-absent. A settled response may report a different amount; matching invoice
-identity and valid settlement proof are required, but exact amount equality is
-not. An explicit `pending` state cannot be overridden by a timestamp or
-preimage. A preimage alone does not establish settlement: an unpaid invoice
-can already have one. The bot ignores the NWC SDK's derived `paid` flag.
-Missing, malformed, or mismatched identity/proof data does not produce a paid
-confirmation. An `unmatched` test is rechecked by later verification polls;
-`/paymenttest reset` archives it when a new test is needed.
+The confirmation is sent only when the raw wallet lookup explicitly reports
+`state=settled`, matches the tracked payment hash, and returns a preimage whose
+SHA-256 matches that hash. A missing, empty, or unknown state stays unresolved
+even if `settled_at`, a preimage, or the SDK's derived `paid` flag is present.
+A settled response may report a different amount; matching invoice identity
+and valid settlement proof are required, but exact amount equality is not. An
+explicit `pending` state cannot be overridden by a timestamp or preimage. A
+preimage alone does not establish settlement: an unpaid invoice can already
+have one. Missing, malformed, or mismatched identity/proof data does not
+produce a paid confirmation. An `unmatched` test is rechecked by later
+verification polls; `/paymenttest reset` archives it when a new test is
+needed.
 
 These requirements prevent a pending invoice with a known preimage from being
 mistaken for a payment.

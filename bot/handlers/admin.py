@@ -74,6 +74,7 @@ from core.membership_payments import (
     next_billing_period,
     next_member_id,
     quote_member_payment_invoice,
+    recover_false_membership_settlement,
     save_multi_period_payment_state,
     save_members,
     save_payment_state,
@@ -95,6 +96,7 @@ from core.group_notification_routing import (
     save_group_notification_categories,
 )
 from core.telegram_metadata import record_group_metadata, save_telegram_metadata
+from core.chat_scope import is_private_chat
 
 # Initialize logger for this module
 logger = logging.getLogger(__name__)
@@ -303,6 +305,7 @@ async def help_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, admin_i
         "/coffeehost add | Name | Telegram ID\n"
         "/coffeehost remove | Name or host-id\n"
         "/payments - Revisar el estado de pagos de membresía\n"
+        "<code>/paymentrecover member-007 2026-11 confirm-unpaid</code> - Recuperar una liquidación falsa\n"
         "/paymenttest - Crear una factura privada de prueba\n"
         "/broadcast - Send a manual message to all subscribers\n\n"
         "💡 <i>Tip: Puedes responder a un borrador o a un evento seleccionado para editarlo con AI.</i>",
@@ -584,6 +587,79 @@ async def handle_payment_status(
             state.get("members", {}),
             selected_period,
         ),
+    )
+
+
+async def payment_recover(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    primary_admin_id,
+    payment_admin_id,
+    state,
+    config,
+):
+    """Recover one explicitly confirmed false membership settlement privately."""
+    if not can_manage_payments(
+        update.effective_user.id,
+        primary_admin_id,
+        payment_admin_id,
+    ):
+        await update.message.reply_text(
+            "❌ No tienes permisos para recuperar pagos de membresía."
+        )
+        return
+    if not is_private_chat(update):
+        await update.message.reply_text(
+            "❌ Usa este comando en un chat privado con el bot."
+        )
+        return
+
+    arguments = getattr(context, "args", []) or []
+    if len(arguments) != 3 or arguments[2].lower() != "confirm-unpaid":
+        await update.message.reply_text(
+            "Uso: /paymentrecover <member-id> <AAAA-MM> confirm-unpaid"
+        )
+        return
+
+    try:
+        normalized_state, recovery = recover_false_membership_settlement(
+            state.get("payment_state", {}),
+            arguments[1],
+            arguments[0],
+            update.effective_user.id,
+        )
+    except (KeyError, ValueError) as exc:
+        await update.message.reply_text(
+            f"❌ No se recuperó ningún registro: {exc}"
+        )
+        return
+
+    try:
+        save_multi_period_payment_state(
+            config["PAYMENT_STATE_FILE"],
+            normalized_state,
+            raise_on_error=True,
+        )
+    except Exception:
+        logger.exception(
+            "Could not persist membership settlement recovery for %s in %s.",
+            recovery["member_id"],
+            recovery["period"],
+        )
+        await update.message.reply_text(
+            "❌ No se pudo guardar la recuperación. No se confirmó ningún cambio."
+        )
+        return
+
+    state["payment_state"] = normalized_state
+    await update.message.reply_text(
+        "✅ Recuperación aplicada.\n"
+        f"Miembro: {recovery['member_id']}\n"
+        f"Periodo: {recovery['period']}\n"
+        "Estado: pendiente de reconciliación; no se generará otra factura "
+        "hasta que la cartera confirme el vencimiento.\n"
+        f"Avisos pendientes suprimidos: {recovery['suppressed_notifications']}. "
+        "Los avisos ya enviados no se pueden retirar."
     )
 
 

@@ -207,7 +207,7 @@ def test_lookup_invoice_preimage_does_not_override_pending_state():
 
 
 def test_lookup_invoice_rejects_derived_paid_flag_without_wallet_state():
-    """The SDK's paid=True cannot settle an invoice without wallet evidence."""
+    """A derived paid flag cannot resolve an invoice without wallet state."""
     session = FakeSession(
         lookup_response={
             "payment_hash": "hash-001",
@@ -223,11 +223,11 @@ def test_lookup_invoice_rejects_derived_paid_flag_without_wallet_state():
         )
     )
 
-    assert status.state == "pending"
+    assert status.state == "unmatched"
 
 
-def test_lookup_invoice_uses_settlement_timestamp_when_state_is_missing():
-    """A wallet may omit optional state while reporting a real settlement."""
+def test_lookup_invoice_keeps_missing_state_unmatched_with_settlement_evidence():
+    """Timestamp and preimage cannot replace explicit wallet settlement state."""
     session = FakeSession(
         lookup_response={
             "payment_hash": "hash-001",
@@ -244,8 +244,51 @@ def test_lookup_invoice_uses_settlement_timestamp_when_state_is_missing():
         )
     )
 
-    assert status.state == "settled"
+    assert status.state == "unmatched"
     assert status.settled_at == 1_800_000_100
+    assert status.preimage == "00" * 32
+
+
+def test_lookup_invoice_keeps_empty_state_unmatched():
+    """An empty state is unresolved even if settlement fields are present."""
+    session = FakeSession(
+        lookup_response={
+            "payment_hash": "hash-001",
+            "state": "",
+            "amount": 25_000,
+            "settled_at": 1_800_000_100,
+            "preimage": "00" * 32,
+        }
+    )
+
+    status = asyncio.run(
+        NwcInvoiceClient(NWC_URI, client_factory=lambda _: session).lookup_invoice(
+            payment_hash="hash-001"
+        )
+    )
+
+    assert status.state == "unmatched"
+
+
+def test_lookup_invoice_preserves_explicit_expired_state():
+    """An explicit expired wallet state stays expired despite a preimage."""
+    session = FakeSession(
+        lookup_response={
+            "payment_hash": "hash-001",
+            "state": "expired",
+            "amount": 25_000,
+            "settled_at": None,
+            "preimage": "00" * 32,
+        }
+    )
+
+    status = asyncio.run(
+        NwcInvoiceClient(NWC_URI, client_factory=lambda _: session).lookup_invoice(
+            payment_hash="hash-001"
+        )
+    )
+
+    assert status.state == "expired"
 
 
 def test_explicit_pending_state_overrides_settlement_timestamp():

@@ -16,6 +16,7 @@ from bot.handlers.admin import (
     coffee_host, remind, manual_promo, linked_promo, linked_promo_done,
     linked_promo_cancel, handle_admin_photo, monthly_calendar, payments,
     handle_payment_review, handle_payment_period, handle_payment_status,
+    payment_recover,
     member_invoice_test, handle_member_invoice_confirmation,
     handle_status_detail,
     payment_test,
@@ -445,6 +446,7 @@ def main():
             BotCommand("calendario", "Subir calendario mensual"),
             BotCommand("members", "Administrar miembros"),
             BotCommand("payments", "Revisar pagos"),
+            BotCommand("paymentrecover", "Recuperar una liquidación falsa"),
             BotCommand("paymenttest", "Probar pagos NWC"),
             BotCommand("memberinvoice", "Probar una factura de miembro"),
         ]
@@ -458,6 +460,7 @@ def main():
                 public_commands + [
                     BotCommand("members", "Administrar miembros"),
                     BotCommand("payments", "Revisar pagos"),
+                    BotCommand("paymentrecover", "Recuperar una liquidación falsa"),
                     BotCommand("memberinvoice", "Probar una factura de miembro"),
                 ],
                 scope=BotCommandScopeChat(chat_id=CONFIG['PAYMENT_ADMIN_ID']),
@@ -640,6 +643,14 @@ def main():
             primary_admin_id=CONFIG['ADMIN_ID'],
             payment_admin_id=CONFIG['PAYMENT_ADMIN_ID'],
             state=STATE,
+        )))
+    app.add_handler(CommandHandler("paymentrecover",
+        partial(
+            payment_recover,
+            primary_admin_id=CONFIG['ADMIN_ID'],
+            payment_admin_id=CONFIG['PAYMENT_ADMIN_ID'],
+            state=STATE,
+            config=CONFIG,
         )))
     app.add_handler(CommandHandler("paymenttest",
         partial(

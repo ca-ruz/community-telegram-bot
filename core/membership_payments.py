@@ -120,6 +120,7 @@ def _normalize_settlement_notifications(raw_notifications):
             )
 
     member_sent_at = raw_notifications.get("member_sent_at")
+    suppressed_at = raw_notifications.get("suppressed_at")
     return {
         "period": str(raw_notifications.get("period", "")),
         "member_id": str(raw_notifications.get("member_id", "")),
@@ -140,7 +141,52 @@ def _normalize_settlement_notifications(raw_notifications):
         "amount_msat": _normalize_invoice_integer(
             raw_notifications.get("amount_msat")
         ),
+        "suppressed_at": (
+            suppressed_at if isinstance(suppressed_at, str) and suppressed_at else None
+        ),
+        "suppressed_by": str(raw_notifications.get("suppressed_by", "")),
+        "suppression_reason": str(
+            raw_notifications.get("suppression_reason", "")
+        ),
     }
+
+
+def _normalize_settlement_recovery_history(raw_history):
+    """Normalize administrative recovery audit entries for an invoice."""
+    if not isinstance(raw_history, list):
+        return []
+
+    history = []
+    for entry in raw_history:
+        if not isinstance(entry, dict):
+            continue
+        recovered_at = entry.get("recovered_at")
+        if not isinstance(recovered_at, str) or not recovered_at:
+            continue
+        try:
+            suppressed_count = max(0, int(entry.get("suppressed_notifications", 0)))
+        except (TypeError, ValueError):
+            suppressed_count = 0
+        history.append({
+            "recovered_at": recovered_at,
+            "recovered_by": str(entry.get("recovered_by", "")),
+            "previous_state": str(entry.get("previous_state", "settled")),
+            "previous_settled_at": (
+                entry.get("previous_settled_at")
+                if isinstance(entry.get("previous_settled_at"), str)
+                else None
+            ),
+            "previous_member_status": str(
+                entry.get("previous_member_status", "unpaid")
+            ),
+            "previous_paid_at": (
+                entry.get("previous_paid_at")
+                if isinstance(entry.get("previous_paid_at"), str)
+                else None
+            ),
+            "suppressed_notifications": suppressed_count,
+        })
+    return history
 
 
 def _normalize_payment_invoice(raw_invoice):
@@ -182,6 +228,9 @@ def _normalize_payment_invoice(raw_invoice):
         "settled_at": settled_at,
         "last_checked_at": last_checked_at,
         "pricing_snapshot": pricing_snapshot,
+        "recovery_history": _normalize_settlement_recovery_history(
+            raw_invoice.get("recovery_history")
+        ),
         "settlement_notifications": _normalize_settlement_notifications(
             raw_invoice.get("settlement_notifications")
         ),
@@ -675,6 +724,84 @@ def update_payment_invoice(
     ):
         member_record["active_invoice_payment_hash"] = None
     return normalized_state
+
+
+def recover_false_membership_settlement(
+    payment_state,
+    period,
+    member_id,
+    actor_id,
+    now=None,
+):
+    """Reopen one administrator-confirmed unpaid invoice without losing history."""
+    period_key = _normalize_period_key(period)
+    actor_key = _normalize_user_id(actor_id)
+    if period_key is None:
+        raise ValueError("A valid billing period is required.")
+    if actor_key is None:
+        raise ValueError("A valid administrator ID is required.")
+
+    normalized_state = migrate_payment_state(payment_state)
+    period_state = normalized_state["periods"].get(period_key)
+    if not isinstance(period_state, dict):
+        raise KeyError(f"Payment period does not exist: {period_key}")
+    member_key = str(member_id).strip()
+    member_record = period_state.get("members", {}).get(member_key)
+    if not isinstance(member_record, dict):
+        raise KeyError(f"Payment member does not exist: {member_key}")
+
+    invoices = _normalize_payment_invoices(member_record.get("payment_invoices"))
+    settled_invoices = [
+        invoice for invoice in invoices.values()
+        if invoice["state"] == "settled"
+    ]
+    if len(settled_invoices) != 1:
+        raise PaymentInvoiceConflict(
+            "Recovery requires exactly one settled invoice for this member-period."
+        )
+
+    invoice = settled_invoices[0]
+    recovered_at = _timestamp_string(now)
+    notifications = invoice.get("settlement_notifications")
+    suppressed_count = 0
+    if notifications is not None:
+        if (
+            notifications.get("member_chat_id")
+            and not notifications.get("member_sent_at")
+        ):
+            suppressed_count += 1
+        for admin_chat_id in notifications.get("admin_chat_ids", []):
+            if not notifications["admin_sent_at"].get(str(admin_chat_id)):
+                suppressed_count += 1
+        if suppressed_count:
+            notifications["suppressed_at"] = recovered_at
+            notifications["suppressed_by"] = str(actor_key)
+            notifications["suppression_reason"] = "admin_confirmed_unpaid"
+
+    recovery_history = invoice.setdefault("recovery_history", [])
+    recovery_history.append({
+        "recovered_at": recovered_at,
+        "recovered_by": str(actor_key),
+        "previous_state": invoice["state"],
+        "previous_settled_at": invoice.get("settled_at"),
+        "previous_member_status": str(member_record.get("status", "unpaid")),
+        "previous_paid_at": member_record.get("paid_at"),
+        "suppressed_notifications": suppressed_count,
+    })
+    invoice["state"] = "unmatched"
+    invoice["expiry_confirmed"] = False
+    invoice["settled_at"] = None
+    member_record["payment_invoices"] = invoices
+    member_record["active_invoice_payment_hash"] = invoice["payment_hash"]
+    member_record["status"] = "unpaid"
+    member_record["paid_at"] = None
+
+    return normalized_state, {
+        "member_id": member_key,
+        "period": period_key,
+        "payment_hash": invoice["payment_hash"],
+        "suppressed_notifications": suppressed_count,
+    }
 
 
 def _payment_invoice_settings(config):
@@ -1184,7 +1311,7 @@ async def deliver_membership_settlement_notifications(context, config, state):
                 notification = _normalize_settlement_notifications(
                     invoice.get("settlement_notifications")
                 )
-                if notification is None:
+                if notification is None or notification.get("suppressed_at"):
                     continue
                 invoice["settlement_notifications"] = notification
 

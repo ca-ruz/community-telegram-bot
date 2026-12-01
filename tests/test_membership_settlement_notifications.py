@@ -14,7 +14,7 @@ from core.membership_payments import (
     deliver_membership_settlement_notifications,
     record_payment_invoice,
 )
-from core.nwc_client import NwcInvoiceStatus
+from core.nwc_client import NwcInvoiceClient, NwcInvoiceStatus
 
 
 NWC_URI = (
@@ -23,6 +23,29 @@ NWC_URI = (
 )
 PAYMENT_PREIMAGE = "00" * 32
 PAYMENT_HASH = hashlib.sha256(bytes.fromhex(PAYMENT_PREIMAGE)).hexdigest()
+
+
+class MissingStateNwcSession:
+    """Return settlement-looking lookup data without an explicit state."""
+
+    async def __aenter__(self):
+        """Open the fake NWC session."""
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        """Close the fake NWC session."""
+        return None
+
+    async def _send_request(self, method, params):
+        """Return a matching hash and preimage with no state field."""
+        assert method == "lookup_invoice"
+        assert params == {"payment_hash": PAYMENT_HASH}
+        return {
+            "payment_hash": PAYMENT_HASH,
+            "amount": 24_288,
+            "settled_at": 1_800_000_100,
+            "preimage": PAYMENT_PREIMAGE,
+        }
 
 
 class SettledNwcClient:
@@ -212,5 +235,43 @@ def test_unverified_invoice_has_no_settlement_notifications(
         deliver_membership_settlement_notifications(context, config, state)
     )
 
+    assert delivery == {"sent": 0, "failed": 0}
+    context.bot.send_message.assert_not_awaited()
+
+
+def test_missing_wallet_state_does_not_queue_or_send_settlement_notices(
+    monkeypatch, tmp_path
+):
+    """Ambiguous settled-looking data cannot change payment or notify anyone."""
+    monkeypatch.setattr(
+        membership_payments,
+        "NwcInvoiceClient",
+        lambda connection_uri: NwcInvoiceClient(
+            connection_uri,
+            client_factory=lambda _: MissingStateNwcSession(),
+        ),
+    )
+    state, config = _state_and_config(tmp_path)
+    result = asyncio.run(
+        check_payment_invoice_status(
+            config,
+            state,
+            now=datetime(2026, 11, 12, 10, 0, tzinfo=timezone.utc),
+        )
+    )
+    member = state["payment_state"]["periods"]["2026-11"]["members"][
+        "member-001"
+    ]
+    invoice = member["payment_invoices"][PAYMENT_HASH]
+    context = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+
+    delivery = asyncio.run(
+        deliver_membership_settlement_notifications(context, config, state)
+    )
+
+    assert result == {"checked": 1, "settled": 0, "failed": 0}
+    assert member["status"] == "unpaid"
+    assert invoice["state"] == "unmatched"
+    assert invoice.get("settlement_notifications") is None
     assert delivery == {"sent": 0, "failed": 0}
     context.bot.send_message.assert_not_awaited()

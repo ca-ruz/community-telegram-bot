@@ -196,16 +196,41 @@ Use this command to inspect the current result:
 ```
 
 The bot sends private success messages only after settlement is verified. The
-raw wallet lookup must match the exact payment hash, include a preimage whose
-SHA-256 matches that hash, and report either `state=settled` or a positive
-`settled_at` when `state` is absent. An explicit `pending` state is never
-treated as paid. When the wallet reports a settled invoice, a difference in
-the returned amount does not block confirmation: the matching payment hash,
-valid preimage, and settlement evidence identify the tracked invoice. The bot
-ignores the NWC SDK's derived `paid` flag because an unpaid invoice may already
-expose its preimage. Leave the test invoice unpaid through at least two
-verification polls and confirm it remains pending before paying it. See [the
-payment test guide](payment-test.md).
+raw wallet lookup must explicitly report `state=settled`, match the exact
+payment hash, and include a preimage whose SHA-256 matches that hash. A missing,
+empty, or unknown state remains unresolved even if `settled_at`, a preimage, or
+the SDK's derived `paid` flag is present. An explicit `pending` state is never
+treated as paid, and an explicit `expired` state is never treated as settled.
+When the wallet explicitly reports a settled invoice, a difference in the
+returned amount does not block confirmation: the matching payment hash and
+valid preimage are still required. Leave the test invoice unpaid through at
+least two verification polls and confirm it remains unresolved before paying
+it. See [the payment test guide](payment-test.md).
+
+### Recovering a False Settlement
+
+Use recovery only after independently confirming that the member-period is
+unpaid. Keep payment verification and automated delivery disabled while
+reviewing affected records. In a private chat with the bot, a primary or
+payment administrator can run:
+
+```text
+/paymentrecover member-007 2026-11 confirm-unpaid
+```
+
+The command only proceeds when exactly one invoice for that member-period is
+marked settled. It restores the member-period to unpaid and the invoice to
+`unmatched`, preserves the invoice and recovery audit history, suppresses
+unsent settlement notices, and keeps the invoice blocked from replacement
+until the wallet explicitly confirms expiry. Notices already delivered cannot
+be recalled. Review each affected member-period individually; the command does
+not infer that other settled records are false.
+
+An unresolved response continues to leave the invoice unpaid. Only a later
+explicit `state=settled` response with the matching hash and valid preimage can
+mark it paid and create new settlement notices. Do not delete invoice history,
+manually create a replacement, or re-enable broad automation before reviewing
+all affected records.
 
 A successful test does not mark any real member or billing period as paid, does
 not send a group message, and does not trigger member reminders. It only
@@ -310,17 +335,18 @@ available for retry after a restart.
 
 A separate verification job checks pending and unresolved invoices using
 `PAYMENT_VERIFICATION_POLL_INTERVAL_SECONDS`. It marks the matching period as
-paid only after the wallet reports that exact invoice as settled, or omits
-`state` but includes a settlement timestamp, and provides a matching payment
-hash and preimage whose SHA-256 matches that hash. An explicit `pending` state
-cannot be overridden by a timestamp or preimage. A settled response may report
-a different amount: the wallet's amount is not required to equal the locally
-quoted millisatoshi amount once invoice identity and settlement proof match.
-Wallet errors or incomplete identity/proof data leave the invoice unresolved
-for a later check. Legacy invoices that were marked expired from their local
-timestamp alone are also rechecked. The manual `/payments` workflow remains
-available. Each invoice stores a pricing snapshot containing the plan,
-quantity, MXN total, and exchange rate used.
+paid only after the wallet explicitly reports that exact invoice as settled and
+provides a matching payment hash and preimage whose SHA-256 matches that hash.
+A missing, empty, or unknown state remains unresolved even if a settlement
+timestamp or preimage is present. An explicit `pending` state cannot be
+overridden by a timestamp or preimage. A settled response may report a
+different amount: the wallet's amount is not required to equal the locally
+quoted millisatoshi amount once the explicit state, invoice identity, and
+settlement proof match. Wallet errors or incomplete identity/proof data leave
+the invoice unresolved for a later check. Legacy invoices that were marked
+expired from their local timestamp alone are also rechecked. The manual
+`/payments` workflow remains available. Each invoice stores a pricing snapshot
+containing the plan, quantity, MXN total, and exchange rate used.
 The local expiry timestamp stops an old invoice from being sent again, but
 does not prove that it was unpaid. The bot checks the wallet before deciding
 whether a late settlement should mark the period paid. A replacement invoice
