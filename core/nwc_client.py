@@ -59,6 +59,7 @@ class NwcInvoiceStatus:
     amount_msat: int | None
     settled_at: int | None
     preimage: str | None = None
+    state_present: bool = True
 
     @property
     def is_settled(self) -> bool:
@@ -235,6 +236,11 @@ def _normalize_status(payload: Any) -> NwcInvoiceStatus:
     if settled_at is not None and settled_at <= 0:
         settled_at = None
     raw_state = _field(payload, "state")
+    state_present = (
+        "state" in payload
+        if isinstance(payload, dict)
+        else hasattr(payload, "state")
+    )
     if isinstance(raw_state, str) and raw_state.strip():
         state = raw_state.strip().lower()
         if state not in NWC_STATUS_STATES:
@@ -250,6 +256,7 @@ def _normalize_status(payload: Any) -> NwcInvoiceStatus:
         amount_msat=_integer_field_alias(payload, ("amount", "amount_msat")),
         settled_at=settled_at,
         preimage=_string_field_alias(payload, ("preimage", "payment_preimage")),
+        state_present=state_present,
     )
 
 

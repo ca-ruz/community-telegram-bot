@@ -1,7 +1,10 @@
 """Tests for verifying membership invoices through NWC."""
 
 import asyncio
+import logging
 from datetime import datetime, timezone
+
+import pytest
 
 from core import membership_payments
 from core.membership_payments import (
@@ -198,9 +201,10 @@ def test_settled_invoice_without_optional_timestamp_uses_verification_time(
 
 
 def test_production_invoice_with_missing_state_remains_unmatched(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, caplog
 ):
     """Timestamp, preimage, and amount discrepancy cannot infer settlement."""
+    caplog.set_level(logging.DEBUG, logger="core.membership_payments")
     monkeypatch.setattr(
         membership_payments,
         "NwcInvoiceClient",
@@ -209,6 +213,10 @@ def test_production_invoice_with_missing_state_remains_unmatched(
         ),
     )
     state = {"payment_state": _invoice_state()}
+    member = state["payment_state"]["periods"]["2026-11"]["members"][
+        "member-001"
+    ]
+    member["payment_invoices"][TEST_PAYMENT_HASH]["expires_at"] = 1
 
     result = asyncio.run(
         check_payment_invoice_status(
@@ -218,12 +226,14 @@ def test_production_invoice_with_missing_state_remains_unmatched(
         )
     )
 
-    member = state["payment_state"]["periods"]["2026-11"]["members"][
-        "member-001"
-    ]
     assert result == {"checked": 1, "settled": 0, "failed": 0}
     assert member["status"] == "unpaid"
     assert member["payment_invoices"][TEST_PAYMENT_HASH]["state"] == "unmatched"
+    assert member["payment_invoices"][TEST_PAYMENT_HASH]["expiry_confirmed"] is False
+    assert "wallet_state_present=False" in caplog.text
+    assert "lnbc-test-invoice" not in caplog.text
+    assert TEST_PAYMENT_HASH not in caplog.text
+    assert TEST_PAYMENT_PREIMAGE not in caplog.text
 
 
 def test_pending_invoice_is_checked_but_member_remains_unpaid(monkeypatch, tmp_path):
@@ -437,6 +447,83 @@ def test_wallet_confirmed_expiry_allows_replacement(monkeypatch, tmp_path):
     assert member["status"] == "unpaid"
     assert member["payment_invoices"][TEST_PAYMENT_HASH]["expiry_confirmed"] is True
     assert member["active_invoice_payment_hash"] is None
+
+
+@pytest.mark.parametrize("reported_amount", [None, 24_288])
+def test_wallet_confirmed_expiry_ignores_missing_or_different_amount(
+    monkeypatch, tmp_path, reported_amount
+):
+    """Matching hash plus explicit expiry is authoritative without amount data."""
+    FakeNwcInvoiceClient.calls = []
+    FakeNwcInvoiceClient.status = NwcInvoiceStatus(
+        payment_hash=TEST_PAYMENT_HASH,
+        state="expired",
+        amount_msat=reported_amount,
+        settled_at=None,
+    )
+    monkeypatch.setattr(
+        membership_payments,
+        "NwcInvoiceClient",
+        FakeNwcInvoiceClient,
+    )
+    state = {"payment_state": _invoice_state()}
+
+    result = asyncio.run(check_payment_invoice_status(_config(tmp_path), state))
+
+    member = state["payment_state"]["periods"]["2026-11"]["members"][
+        "member-001"
+    ]
+    invoice = member["payment_invoices"][TEST_PAYMENT_HASH]
+    assert result == {"checked": 1, "settled": 0, "failed": 0}
+    assert member["status"] == "unpaid"
+    assert invoice["state"] == "expired"
+    assert invoice["expiry_confirmed"] is True
+    assert member["active_invoice_payment_hash"] is None
+
+    reloaded_state = {
+        "payment_state": load_multi_period_payment_state(
+            _config(tmp_path)["PAYMENT_STATE_FILE"]
+        )
+    }
+    second_result = asyncio.run(
+        check_payment_invoice_status(_config(tmp_path), reloaded_state)
+    )
+    assert second_result == {"checked": 0, "settled": 0, "failed": 0}
+    assert FakeNwcInvoiceClient.calls == [TEST_PAYMENT_HASH]
+    assert reloaded_state["payment_state"]["periods"]["2026-11"]["members"][
+        "member-001"
+    ]["status"] == "unpaid"
+
+
+def test_expired_wallet_response_with_wrong_hash_stays_unmatched(
+    monkeypatch, tmp_path
+):
+    """An expiry result cannot release an invoice with a different hash."""
+    FakeNwcInvoiceClient.calls = []
+    FakeNwcInvoiceClient.status = NwcInvoiceStatus(
+        payment_hash="different-payment-hash",
+        state="expired",
+        amount_msat=25_000,
+        settled_at=None,
+    )
+    monkeypatch.setattr(
+        membership_payments,
+        "NwcInvoiceClient",
+        FakeNwcInvoiceClient,
+    )
+    state = {"payment_state": _invoice_state()}
+
+    result = asyncio.run(check_payment_invoice_status(_config(tmp_path), state))
+
+    member = state["payment_state"]["periods"]["2026-11"]["members"][
+        "member-001"
+    ]
+    invoice = member["payment_invoices"][TEST_PAYMENT_HASH]
+    assert result == {"checked": 1, "settled": 0, "failed": 0}
+    assert member["status"] == "unpaid"
+    assert invoice["state"] == "unmatched"
+    assert invoice["expiry_confirmed"] is False
+    assert member["active_invoice_payment_hash"] == TEST_PAYMENT_HASH
 
 
 def test_invoice_creation_rejects_unexpected_amount(monkeypatch, tmp_path):

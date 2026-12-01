@@ -347,6 +347,16 @@ the invoice unresolved for a later check. Legacy invoices that were marked
 expired from their local timestamp alone are also rechecked. The manual
 `/payments` workflow remains available. Each invoice stores a pricing snapshot
 containing the plan, quantity, MXN total, and exchange rate used.
+
+Expiry reconciliation also requires an authoritative wallet response. An
+explicit `expired` state for the matching payment hash confirms expiry even if
+the wallet omits or reports a different amount; amount metadata is not proof of
+expiry. Missing or unknown wallet state remains unresolved, even after the
+local expiry timestamp has passed, and blocks replacement invoice creation.
+Do not edit payment state files or treat a preimage/timestamp alone as proof.
+If the invoice remains unresolved, inspect its status directly in the wallet
+and use the manual payment workflow only after independently verifying payment.
+
 The local expiry timestamp stops an old invoice from being sent again, but
 does not prove that it was unpaid. The bot checks the wallet before deciding
 whether a late settlement should mark the period paid. A replacement invoice

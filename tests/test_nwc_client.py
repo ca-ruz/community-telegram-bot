@@ -182,6 +182,7 @@ def test_lookup_invoice_normalizes_settled_response():
     assert status.amount_msat == 25_000
     assert status.settled_at == 1_800_000_100
     assert status.preimage == "00" * 32
+    assert status.state_present is True
     assert status.is_settled is True
 
 
@@ -247,6 +248,7 @@ def test_lookup_invoice_keeps_missing_state_unmatched_with_settlement_evidence()
     assert status.state == "unmatched"
     assert status.settled_at == 1_800_000_100
     assert status.preimage == "00" * 32
+    assert status.state_present is False
 
 
 def test_lookup_invoice_keeps_empty_state_unmatched():
@@ -268,6 +270,7 @@ def test_lookup_invoice_keeps_empty_state_unmatched():
     )
 
     assert status.state == "unmatched"
+    assert status.state_present is True
 
 
 def test_lookup_invoice_preserves_explicit_expired_state():
@@ -289,6 +292,7 @@ def test_lookup_invoice_preserves_explicit_expired_state():
     )
 
     assert status.state == "expired"
+    assert status.state_present is True
 
 
 def test_explicit_pending_state_overrides_settlement_timestamp():
@@ -331,6 +335,7 @@ def test_malformed_state_cannot_fall_back_to_settlement_timestamp():
     )
 
     assert status.state == "unmatched"
+    assert status.state_present is True
 
 
 def test_lookup_invoice_accepts_settled_state_without_timestamp():

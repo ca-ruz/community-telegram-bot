@@ -1157,30 +1157,51 @@ async def check_payment_invoice_status(config, state, now=None):
                 amount_matches = _invoice_status_amount_matches(
                     status, invoice.get("amount_msat")
                 )
-                if not hash_matches or (
-                    status_state != "settled" and not amount_matches
-                ):
+                if not hash_matches:
                     status_state = "unmatched"
-                elif status_state == "settled" and not _invoice_status_has_settlement_proof(
-                    status,
-                    payment_hash,
-                ):
-                    logger.warning(
-                        "NWC reported membership settlement without valid proof; "
-                        "keeping the invoice unmatched."
-                    )
-                    status_state = "unmatched"
-                elif status_state == "settled" and not amount_matches:
-                    logger.warning(
-                        "NWC lookup amount differs for settled membership invoice "
-                        "for %s in %s (expected=%s msat, returned=%s msat); "
-                        "accepting only after hash and settlement proof validation.",
+                elif status_state == "settled":
+                    if not _invoice_status_has_settlement_proof(
+                        status,
+                        payment_hash,
+                    ):
+                        logger.warning(
+                            "NWC reported membership settlement without valid proof; "
+                            "keeping the invoice unmatched."
+                        )
+                        status_state = "unmatched"
+                    elif not amount_matches:
+                        logger.warning(
+                            "NWC lookup amount differs for settled membership invoice "
+                            "for %s in %s (expected=%s msat, returned=%s msat); "
+                            "accepting only after hash and settlement proof validation.",
+                            member_id,
+                            period,
+                            invoice.get("amount_msat"),
+                            getattr(status, "amount_msat", None),
+                        )
+                elif status_state == "expired":
+                    if not amount_matches:
+                        logger.info(
+                            "Wallet confirmed expiry for membership invoice for %s "
+                            "in %s; amount metadata differs or is missing, but the "
+                            "matching payment hash and explicit expired state are authoritative.",
+                            member_id,
+                            period,
+                        )
+                elif status_state in {"pending", "failed"}:
+                    if status_state == "failed" or not amount_matches:
+                        status_state = "unmatched"
+                elif status_state == "unmatched":
+                    logger.debug(
+                        "Membership invoice for %s in %s remains unresolved "
+                        "(wallet_state_present=%s, hash_matches=%s, amount_matches=%s).",
                         member_id,
                         period,
-                        invoice.get("amount_msat"),
-                        getattr(status, "amount_msat", None),
+                        getattr(status, "state_present", False),
+                        hash_matches,
+                        amount_matches,
                     )
-                elif status_state == "failed":
+                if status_state == "failed":
                     status_state = "unmatched"
                 if status_state == "pending" and _invoice_is_expired(
                     invoice, checked_at

@@ -132,6 +132,22 @@ El bot utilizará la conexión para:
 El bot no podrá gastar fondos, pagar facturas externas ni acceder directamente
 al puerto RPC del nodo.
 
+## Facturas vencidas sin estado concluyente
+
+El bot confirma el vencimiento cuando la cartera informa explícitamente
+`state=expired` para el hash de pago esperado. Esa confirmación no depende de
+que la cartera devuelva el mismo monto; el monto no demuestra el vencimiento.
+Si la cartera omite o devuelve un estado desconocido, la factura permanece sin
+resolver y no se crea otra automáticamente, aunque ya haya pasado su fecha de
+expiración local.
+
+No edites `data/payment_state.json` ni marques un pago como recibido basándote
+solo en la fecha local, un preimage o `settled_at`. Revisa la factura en la
+cartera. Si confirmas el pago de forma independiente, registra el pago por el
+flujo manual; si no puedes confirmar ni el pago ni el vencimiento, conserva el
+estado pendiente de reconciliación y comparte con el administrador los logs
+sanitizados, nunca la URI NWC, el hash ni el preimage.
+
 ## Prueba inicial
 
 Antes de activar la automatización para todos los miembros:
