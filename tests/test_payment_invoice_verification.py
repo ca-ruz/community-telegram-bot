@@ -72,8 +72,8 @@ class FakeNwcInvoiceClient:
         return self.status
 
 
-class SettledRawNwcSession:
-    """Return a paid wallet response with no optional NIP-47 state field."""
+class MissingStateRawNwcSession:
+    """Return settlement-looking data without an explicit wallet state."""
 
     async def __aenter__(self):
         """Open the fake session."""
@@ -84,13 +84,13 @@ class SettledRawNwcSession:
         return None
 
     async def _send_request(self, method, params):
-        """Return the wallet's timestamp and exact invoice proof."""
+        """Return the ambiguous response shape observed in production."""
         assert method == "lookup_invoice"
         assert params == {"payment_hash": TEST_PAYMENT_HASH}
         return {
             "payment_hash": TEST_PAYMENT_HASH,
             "type": "incoming",
-            "amount": 25_000,
+            "amount": 24_288,
             "settled_at": 1_783_599_600,
             "preimage": TEST_PAYMENT_PREIMAGE,
         }
@@ -197,15 +197,15 @@ def test_settled_invoice_without_optional_timestamp_uses_verification_time(
     assert member["payment_invoices"][TEST_PAYMENT_HASH]["settled_at"] is None
 
 
-def test_production_invoice_accepts_wallet_timestamp_without_state(
+def test_production_invoice_with_missing_state_remains_unmatched(
     monkeypatch, tmp_path
 ):
-    """A paid member is recognized from the wallet's timestamp-only response."""
+    """Timestamp, preimage, and amount discrepancy cannot infer settlement."""
     monkeypatch.setattr(
         membership_payments,
         "NwcInvoiceClient",
         lambda uri: NwcInvoiceClient(
-            uri, client_factory=lambda _: SettledRawNwcSession()
+            uri, client_factory=lambda _: MissingStateRawNwcSession()
         ),
     )
     state = {"payment_state": _invoice_state()}
@@ -221,8 +221,9 @@ def test_production_invoice_accepts_wallet_timestamp_without_state(
     member = state["payment_state"]["periods"]["2026-11"]["members"][
         "member-001"
     ]
-    assert result == {"checked": 1, "settled": 1, "failed": 0}
-    assert member["status"] == "paid"
+    assert result == {"checked": 1, "settled": 0, "failed": 0}
+    assert member["status"] == "unpaid"
+    assert member["payment_invoices"][TEST_PAYMENT_HASH]["state"] == "unmatched"
 
 
 def test_pending_invoice_is_checked_but_member_remains_unpaid(monkeypatch, tmp_path):
