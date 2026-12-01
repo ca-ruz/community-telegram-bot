@@ -240,9 +240,8 @@ def _normalize_status(payload: Any) -> NwcInvoiceStatus:
         if state not in NWC_STATUS_STATES:
             state = "unmatched"
     elif raw_state is None or raw_state == "":
-        # NIP-47 permits state to be absent. A settlement timestamp is an
-        # independent wallet signal; a preimage or SDK paid flag is not.
-        state = "settled" if settled_at is not None else "pending"
+        # Optional settlement fields cannot replace an explicit wallet state.
+        state = "unmatched"
     else:
         state = "unmatched"
     return NwcInvoiceStatus(
