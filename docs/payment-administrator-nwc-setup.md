@@ -121,10 +121,12 @@ El bot utilizará la conexión para:
 2. Asociar la factura con el miembro, el periodo y el monto esperado.
 3. Enviar la factura al miembro por Telegram.
 4. Detectar o consultar si la factura fue liquidada.
-5. Marcar el pago como confirmado únicamente cuando la respuesta NWC coincida
-   con el hash y monto de la factura, incluya un preimage válido cuyo SHA-256
-   coincida con el hash, e indique `state=settled` o, si omite `state`, incluya
-   un `settled_at` positivo. Un estado explícito `pending` no confirma el pago.
+5. Marcar el pago como confirmado únicamente cuando NWC indique explícitamente
+   `state=settled`, coincida el hash e incluya un preimage válido cuyo SHA-256
+   coincida con ese hash. Una diferencia en el monto informado no impide la
+   confirmación si se cumplen esas pruebas. Si falta el estado, está vacío o no
+   se reconoce, la respuesta queda sin resolver aunque incluya `settled_at` o
+   un preimage. Un estado explícito `pending` nunca confirma el pago.
 6. Reconciliar facturas después de reinicios o interrupciones.
 
 El bot no podrá gastar fondos, pagar facturas externas ni acceder directamente
