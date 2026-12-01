@@ -236,7 +236,11 @@ def _normalize_status(payload: Any) -> NwcInvoiceStatus:
     if settled_at is not None and settled_at <= 0:
         settled_at = None
     raw_state = _field(payload, "state")
-    state_present = isinstance(raw_state, str) and bool(raw_state.strip())
+    state_present = (
+        "state" in payload
+        if isinstance(payload, dict)
+        else hasattr(payload, "state")
+    )
     if isinstance(raw_state, str) and raw_state.strip():
         state = raw_state.strip().lower()
         if state not in NWC_STATUS_STATES:
