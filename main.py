@@ -16,6 +16,7 @@ from bot.handlers.admin import (
     edit_event_start, handle_edit_selection, handle_edit_confirm, handle_admin_chat, handle_voice_admin,
     coffee_host, remind, manual_promo, linked_promo, linked_promo_done,
     linked_promo_cancel, handle_admin_photo, monthly_calendar, payments,
+    member_invoice_request, handle_member_invoice_period_selection,
     handle_payment_review, handle_payment_period, handle_payment_status,
     payment_recover,
     payment_rate,
@@ -423,6 +424,7 @@ def main():
             ),
             BotCommand("bitdevs", "Ver BitDevs"),
             BotCommand("web", "Visitar el sitio web"),
+        BotCommand("invoice", "Solicitar factura de membresía"),
         ]
         await application.bot.set_my_commands(public_commands)
 
@@ -586,6 +588,12 @@ def main():
     app.add_handler(CommandHandler("eventos", partial(eventos, config=CONFIG)))
     app.add_handler(CommandHandler("bitdevs", partial(bitdevs, config=CONFIG)))
     app.add_handler(CommandHandler("web", partial(web, config=CONFIG)))
+    app.add_handler(CommandHandler("invoice",
+        partial(
+            member_invoice_request,
+            state=STATE,
+            config=CONFIG,
+        )))
     
     # Admin Command Handlers
     app.add_handler(CommandHandler("broadcast", 
@@ -780,6 +788,13 @@ def main():
             config=CONFIG,
         ),
         pattern="^payment_toggle"))
+    app.add_handler(CallbackQueryHandler(
+        partial(
+            handle_member_invoice_period_selection,
+            state=STATE,
+            config=CONFIG,
+        ),
+        pattern="^member_invoice_period:"))
     app.add_handler(CallbackQueryHandler(
         partial(
             handle_member_invoice_confirmation,

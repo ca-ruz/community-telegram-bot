@@ -44,6 +44,7 @@ from core.membership_exchange import (
     ExchangeRateError,
     MonthlyRateSnapshotExists,
     load_monthly_mxn_btc_rates,
+    membership_price_mxn,
     normalize_rate_period,
     set_monthly_mxn_btc_rate,
 )
@@ -75,6 +76,7 @@ from core.membership_payments import (
     can_manage_payments,
     current_billing_period,
     deliver_member_payment_invoice,
+    format_payment_period,
     get_active_payment_invoice,
     get_or_create_payment_invoice,
     invoice_delivery_key,
@@ -964,6 +966,251 @@ async def manage_members(
         "/members add | Nombre | Telegram ID | Plan | Cantidad\n"
         "/members update | member-id | Nombre | Telegram ID | Plan | Cantidad\n"
         "/members deactivate | member-id"
+    )
+
+
+def _member_invoice_request_member(telegram_user_id, state):
+    """Resolve one active registered member and validate their pricing plan."""
+    try:
+        normalized_telegram_id = int(telegram_user_id)
+    except (TypeError, ValueError):
+        return "No se pudo identificar tu cuenta de Telegram.", None
+
+    matches = []
+    for member_id, member in state.get("members", {}).items():
+        if not isinstance(member, dict) or not member.get("active", True):
+            continue
+        try:
+            member_telegram_id = int(member.get("telegram_id"))
+        except (TypeError, ValueError):
+            continue
+        if member_telegram_id == normalized_telegram_id:
+            matches.append((str(member_id), member))
+
+    if not matches:
+        return (
+            "Tu cuenta de Telegram no está vinculada a una membresía activa. "
+            "Contacta al administrador para que revise tu registro.",
+            None,
+        )
+    if len(matches) != 1:
+        logger.error(
+            "Multiple active membership records use Telegram account %s.",
+            normalized_telegram_id,
+        )
+        return (
+            "Tu cuenta está vinculada a más de un registro. "
+            "Contacta al administrador antes de solicitar una factura.",
+            None,
+        )
+
+    member_id, member = matches[0]
+    try:
+        membership_price_mxn(member, state.get("membership_plans", {}))
+    except (TypeError, ValueError):
+        return (
+            "Tu membresía no tiene un plan o cantidad configurados correctamente. "
+            "Contacta al administrador; no se creó ninguna factura.",
+            None,
+        )
+    return None, {"member_id": member_id, "member": member}
+
+
+def _member_invoice_period_options(member_id, payment_state):
+    """Return unpaid and blocked periods for one member from persisted payment state."""
+    periods = payment_state.get("periods", {})
+    if not isinstance(periods, dict):
+        return [], [], []
+
+    unpaid_periods = []
+    paid_periods = []
+    reconciling_periods = []
+    for period in sorted(periods):
+        try:
+            normalized_period = datetime.strptime(str(period), "%Y-%m").strftime("%Y-%m")
+        except (TypeError, ValueError):
+            continue
+        if normalized_period != period:
+            continue
+        period_state = periods[period]
+        records = period_state.get("members", {}) if isinstance(period_state, dict) else {}
+        record = records.get(member_id) if isinstance(records, dict) else None
+        if not isinstance(record, dict):
+            continue
+        if record.get("status") == "paid":
+            paid_periods.append(period)
+            continue
+        invoices = record.get("payment_invoices", {})
+        has_settled_invoice = isinstance(invoices, dict) and any(
+            isinstance(invoice, dict) and invoice.get("state") == "settled"
+            for invoice in invoices.values()
+        )
+        if has_settled_invoice:
+            reconciling_periods.append(period)
+        else:
+            unpaid_periods.append(period)
+    return unpaid_periods, paid_periods, reconciling_periods
+
+
+def _member_invoice_period_keyboard(periods):
+    """Build one private selection button for each available billing period."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            format_payment_period(period),
+            callback_data=f"member_invoice_period:{period}",
+        )]
+        for period in periods
+    ])
+
+
+async def member_invoice_request(update, context, state, config):
+    """Privately show an active member their unpaid billing periods."""
+    if not is_private_chat(update):
+        await update.message.reply_text(
+            "Por privacidad, abre el chat privado con el bot y usa /invoice allí."
+        )
+        return
+    if not config.get("PAYMENT_VERIFICATION_ENABLED", False):
+        await update.message.reply_text(
+            "La solicitud de facturas está temporalmente desactivada. "
+            "Contacta al administrador."
+        )
+        return
+
+    error, member_info = _member_invoice_request_member(
+        update.effective_user.id,
+        state,
+    )
+    if error:
+        await update.message.reply_text(error)
+        return
+
+    member = member_info["member"]
+    member_id = member_info["member_id"]
+    plans = state.get("membership_plans", {})
+    plan_label = format_membership_plan(member, plans)
+    unpaid_periods, paid_periods, reconciling_periods = (
+        _member_invoice_period_options(member_id, state.get("payment_state", {}))
+    )
+    if not unpaid_periods:
+        messages = []
+        if paid_periods:
+            messages.append(
+                "Periodos registrados como pagados: "
+                + ", ".join(format_payment_period(period) for period in paid_periods)
+                + "."
+            )
+        if reconciling_periods:
+            messages.append(
+                "Hay pagos en proceso de verificación para: "
+                + ", ".join(
+                    format_payment_period(period)
+                    for period in reconciling_periods
+                )
+                + ". No solicites otra factura para esos periodos."
+            )
+        if not messages:
+            messages.append(
+                "No encontramos periodos pendientes asociados a tu membresía. "
+                "Si esperabas una factura, contacta al administrador."
+            )
+        await update.message.reply_text("\n\n".join(messages))
+        return
+
+    reconciliation_note = ""
+    if reconciling_periods:
+        reconciliation_note = (
+            "\n\nTambién hay un pago en verificación para: "
+            + ", ".join(
+                format_payment_period(period)
+                for period in reconciling_periods
+            )
+            + ". No solicites otra factura para esos periodos."
+        )
+    await update.message.reply_text(
+        f"Hola {escape(str(member.get('name', '')))}.\n"
+        f"Plan registrado: {escape(plan_label)}.\n\n"
+        "Elige el periodo que deseas pagar. El bot usará tu plan registrado y "
+        "te mostrará el monto y vencimiento antes de enviar la factura. "
+        "Después podrás pagar escaneando el QR o copiando la factura Lightning. "
+        "No necesitas enviar tu plan, monto ni datos de pago por el chat."
+        f"{reconciliation_note}",
+        reply_markup=_member_invoice_period_keyboard(unpaid_periods),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def handle_member_invoice_period_selection(update, context, state, config):
+    """Revalidate a member-period choice without creating an invoice yet."""
+    query = update.callback_query
+    if not is_private_chat(update):
+        await query.answer(
+            "Por privacidad, solicita la factura en el chat privado con el bot.",
+            show_alert=True,
+        )
+        return
+    if not config.get("PAYMENT_VERIFICATION_ENABLED", False):
+        await query.answer(
+            "La solicitud de facturas está temporalmente desactivada.",
+            show_alert=True,
+        )
+        return
+
+    action, separator, period = str(query.data).partition(":")
+    if action != "member_invoice_period" or not separator:
+        await query.answer("La selección no es válida.", show_alert=True)
+        return
+    try:
+        normalized_period = datetime.strptime(period, "%Y-%m").strftime("%Y-%m")
+    except ValueError:
+        await query.answer("El periodo seleccionado no es válido.", show_alert=True)
+        return
+    if normalized_period != period:
+        await query.answer("El periodo seleccionado no es válido.", show_alert=True)
+        return
+
+    error, member_info = _member_invoice_request_member(
+        query.from_user.id,
+        state,
+    )
+    if error:
+        await query.answer(error, show_alert=True)
+        return
+
+    member_id = member_info["member_id"]
+    unpaid_periods, paid_periods, reconciling_periods = (
+        _member_invoice_period_options(member_id, state.get("payment_state", {}))
+    )
+    if period in paid_periods:
+        await query.answer("Este periodo ya aparece pagado.", show_alert=True)
+        await query.edit_message_text(
+            f"{format_payment_period(period)} ya aparece pagado. "
+            "No necesitas otra factura."
+        )
+        return
+    if period in reconciling_periods:
+        await query.answer("El pago sigue en verificación.", show_alert=True)
+        await query.edit_message_text(
+            f"El pago de {format_payment_period(period)} está en verificación. "
+            "No solicites otra factura todavía."
+        )
+        return
+    if period not in unpaid_periods:
+        await query.answer(
+            "Ese periodo ya no está disponible para solicitar una factura.",
+            show_alert=True,
+        )
+        return
+
+    context.user_data["member_invoice_selection"] = {
+        "member_id": member_id,
+        "period": period,
+    }
+    await query.answer("Periodo seleccionado.")
+    await query.edit_message_text(
+        f"Seleccionaste {format_payment_period(period)} para "
+        f"{escape(str(member_info['member'].get('name', member_id)))}.\n"
+        "No se creó ni envió una factura en esta etapa."
     )
 
 
