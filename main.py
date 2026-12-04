@@ -1,3 +1,4 @@
+import asyncio
 import os
 import logging
 from functools import partial
@@ -15,8 +16,11 @@ from bot.handlers.admin import (
     edit_event_start, handle_edit_selection, handle_edit_confirm, handle_admin_chat, handle_voice_admin,
     coffee_host, remind, manual_promo, linked_promo, linked_promo_done,
     linked_promo_cancel, handle_admin_photo, monthly_calendar, payments,
+    member_invoice_request, handle_member_invoice_period_selection,
+    handle_member_invoice_issue,
     handle_payment_review, handle_payment_period, handle_payment_status,
     payment_recover,
+    payment_rate,
     member_invoice_test, handle_member_invoice_confirmation,
     handle_status_detail,
     payment_test,
@@ -46,6 +50,7 @@ from core.payment_test_state import (
     load_payment_test_state,
     parse_payment_test_amount_sats,
 )
+from core.membership_exchange import capture_monthly_mxn_btc_rate
 from core.membership_payments import (
     check_payment_invoice_status,
     check_payment_test_invoice_status,
@@ -269,6 +274,10 @@ CONFIG = {
         'PAYMENT_EXCHANGE_RATE_URL',
         'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=mxn',
     ).strip(),
+    'PAYMENT_MONTHLY_EXCHANGE_RATES_FILE': os.getenv(
+        'PAYMENT_MONTHLY_EXCHANGE_RATES_FILE',
+        'data/payment_monthly_exchange_rates.json',
+    ),
     'PAYMENT_EXCHANGE_RATE_CACHE_FILE': os.getenv(
         'PAYMENT_EXCHANGE_RATE_CACHE_FILE',
         'data/payment_exchange_rate.json',
@@ -416,6 +425,7 @@ def main():
             ),
             BotCommand("bitdevs", "Ver BitDevs"),
             BotCommand("web", "Visitar el sitio web"),
+        BotCommand("invoice", "Solicitar factura de membresía"),
         ]
         await application.bot.set_my_commands(public_commands)
 
@@ -446,6 +456,7 @@ def main():
             BotCommand("calendario", "Subir calendario mensual"),
             BotCommand("members", "Administrar miembros"),
             BotCommand("payments", "Revisar pagos"),
+            BotCommand("paymentrate", "Consultar o registrar tipo de cambio"),
             BotCommand("paymentrecover", "Recuperar una liquidación falsa"),
             BotCommand("paymenttest", "Probar pagos NWC"),
             BotCommand("memberinvoice", "Probar una factura de miembro"),
@@ -460,6 +471,7 @@ def main():
                 public_commands + [
                     BotCommand("members", "Administrar miembros"),
                     BotCommand("payments", "Revisar pagos"),
+                    BotCommand("paymentrate", "Consultar o registrar tipo de cambio"),
                     BotCommand("paymentrecover", "Recuperar una liquidación falsa"),
                     BotCommand("memberinvoice", "Probar una factura de miembro"),
                 ],
@@ -485,6 +497,21 @@ def main():
     async def payment_reminder_job(context):
         await check_payment_reminders(context, config=CONFIG, state=STATE)
 
+    async def monthly_rate_snapshot_job(context):
+        try:
+            snapshot = await asyncio.to_thread(
+                capture_monthly_mxn_btc_rate,
+                CONFIG,
+            )
+        except Exception as error:
+            logger.warning("Could not capture monthly membership exchange rate: %s", error)
+            return
+        if snapshot:
+            logger.info(
+                "Captured first-day membership exchange rate for %s.",
+                snapshot["period"],
+            )
+
     async def payment_verification_job(context):
         await check_payment_invoice_status(config=CONFIG, state=STATE)
         await deliver_membership_settlement_notifications(
@@ -503,6 +530,11 @@ def main():
 
     job_queue = app.job_queue
     interval_seconds = CONFIG['CHECK_INTERVAL_MINUTES'] * 60
+    job_queue.run_repeating(
+        monthly_rate_snapshot_job,
+        interval=3600,
+        first=5,
+    )
     if CONFIG.get('ENABLE_CALENDAR_POLLING', True):
         job_queue.run_repeating(calendar_job, interval=interval_seconds, first=10)
     if CONFIG.get('ENABLE_COFFEE_HOST_REMINDERS', True):
@@ -557,6 +589,12 @@ def main():
     app.add_handler(CommandHandler("eventos", partial(eventos, config=CONFIG)))
     app.add_handler(CommandHandler("bitdevs", partial(bitdevs, config=CONFIG)))
     app.add_handler(CommandHandler("web", partial(web, config=CONFIG)))
+    app.add_handler(CommandHandler("invoice",
+        partial(
+            member_invoice_request,
+            state=STATE,
+            config=CONFIG,
+        )))
     
     # Admin Command Handlers
     app.add_handler(CommandHandler("broadcast", 
@@ -643,6 +681,13 @@ def main():
             primary_admin_id=CONFIG['ADMIN_ID'],
             payment_admin_id=CONFIG['PAYMENT_ADMIN_ID'],
             state=STATE,
+        )))
+    app.add_handler(CommandHandler("paymentrate",
+        partial(
+            payment_rate,
+            primary_admin_id=CONFIG['ADMIN_ID'],
+            payment_admin_id=CONFIG['PAYMENT_ADMIN_ID'],
+            config=CONFIG,
         )))
     app.add_handler(CommandHandler("paymentrecover",
         partial(
@@ -744,6 +789,20 @@ def main():
             config=CONFIG,
         ),
         pattern="^payment_toggle"))
+    app.add_handler(CallbackQueryHandler(
+        partial(
+            handle_member_invoice_issue,
+            state=STATE,
+            config=CONFIG,
+        ),
+        pattern="^member_invoice_(?:issue|abort):"))
+    app.add_handler(CallbackQueryHandler(
+        partial(
+            handle_member_invoice_period_selection,
+            state=STATE,
+            config=CONFIG,
+        ),
+        pattern="^member_invoice_period:"))
     app.add_handler(CallbackQueryHandler(
         partial(
             handle_member_invoice_confirmation,

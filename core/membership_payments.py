@@ -11,6 +11,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from core.group_notification_routing import get_group_targets
 from core.membership_exchange import (
     MxnBtcRateProvider,
+    get_monthly_mxn_btc_rate,
     membership_price_mxn,
     mxn_to_msat,
 )
@@ -654,6 +655,11 @@ def record_payment_invoice(
         member_record["active_invoice_payment_hash"] = payment_hash
         return normalized_state
 
+    if any(invoice.get("state") == "settled" for invoice in invoices.values()):
+        raise PaymentInvoiceConflict(
+            f"A settled invoice already exists for member-period: {member_key}"
+        )
+
     if member_record.get("status") == "paid":
         raise PaymentInvoiceConflict(
             f"Cannot create an invoice for an already paid member: {member_key}"
@@ -819,26 +825,73 @@ def _payment_invoice_settings(config):
     return connection_uri, expiry_seconds
 
 
-def _member_invoice_pricing(member, membership_plans, config, now=None):
+def _member_invoice_pricing(member, membership_plans, config, now=None, period=None):
     """Calculate an invoice amount and retain the rate used for that invoice."""
     amount_mxn = membership_price_mxn(member, membership_plans)
-    rate_provider = MxnBtcRateProvider(
-        config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
-        config.get(
-            "PAYMENT_EXCHANGE_RATE_CACHE_FILE",
-            "data/payment_exchange_rate.json",
-        ),
-        max_age_seconds=config.get("PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS", 900),
-        timeout_seconds=config.get("PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS", 10),
-    )
-    rate = rate_provider.get_rate(now)
+    rate_snapshot = None
+    if period is not None:
+        normalized_period = _normalize_period_key(period)
+        if normalized_period != period:
+            raise ValueError("A valid billing period is required for invoice pricing.")
+        issue_time = now or datetime.now(timezone.utc)
+        if issue_time.tzinfo is None:
+            issue_time = issue_time.replace(tzinfo=timezone.utc)
+        local_date = issue_time.astimezone(get_community_timezone()).date()
+        period_start = datetime.strptime(period, "%Y-%m").date().replace(day=1)
+        if local_date >= period_start:
+            rate_snapshot = get_monthly_mxn_btc_rate(
+                config.get(
+                    "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE",
+                    "data/payment_monthly_exchange_rates.json",
+                ),
+                period,
+            )
+            rate = rate_snapshot["mxn_per_btc"]
+        else:
+            rate_provider = MxnBtcRateProvider(
+                config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
+                config.get(
+                    "PAYMENT_EXCHANGE_RATE_CACHE_FILE",
+                    "data/payment_exchange_rate.json",
+                ),
+                max_age_seconds=config.get(
+                    "PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS",
+                    900,
+                ),
+                timeout_seconds=config.get("PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS", 10),
+            )
+            rate = rate_provider.get_rate(now)
+    else:
+        rate_provider = MxnBtcRateProvider(
+            config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
+            config.get(
+                "PAYMENT_EXCHANGE_RATE_CACHE_FILE",
+                "data/payment_exchange_rate.json",
+            ),
+            max_age_seconds=config.get("PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS", 900),
+            timeout_seconds=config.get("PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS", 10),
+        )
+        rate = rate_provider.get_rate(now)
     amount_msat = mxn_to_msat(amount_mxn, rate)
-    return amount_msat, {
+    pricing_snapshot = {
         "plan": str(member.get("membership_plan", "")),
         "quantity": member.get("membership_quantity", 1),
         "amount_mxn": str(amount_mxn),
         "mxn_per_btc": str(rate),
     }
+    if rate_snapshot:
+        pricing_snapshot.update({
+            "rate_basis": "first_day_snapshot",
+            "rate_date": f"{period}-01",
+            "rate_source": rate_snapshot["source"],
+            "rate_captured_at": rate_snapshot["captured_at"],
+        })
+    elif period:
+        pricing_snapshot.update({
+            "rate_basis": "live_quote_at_creation",
+            "rate_period": period,
+        })
+    return amount_msat, pricing_snapshot
 
 
 def _invoice_is_expired(invoice, now=None):
@@ -850,6 +903,20 @@ def _invoice_is_expired(invoice, now=None):
     if current_time.tzinfo is None:
         current_time = current_time.replace(tzinfo=timezone.utc)
     return expires_at <= int(current_time.astimezone(timezone.utc).timestamp())
+
+
+def can_resend_payment_invoice(invoice, now=None):
+    """Return whether a tracked invoice has known time remaining for a resend."""
+    if not isinstance(invoice, dict):
+        return False
+    if invoice.get("state") not in {"pending", "unmatched"}:
+        return False
+    if invoice.get("expiry_confirmed") is True:
+        return False
+    expires_at = _normalize_invoice_integer(invoice.get("expires_at"))
+    if expires_at is None or expires_at <= 0:
+        return False
+    return not _invoice_is_expired(invoice, now)
 
 
 def _replace_payment_member_record(payment_state, normalized_state, period, member_id):
@@ -903,6 +970,7 @@ async def get_or_create_payment_invoice(
             membership_plans,
             config,
             now=now,
+            period=period,
         )
         if (
             expected_pricing_snapshot is not None
@@ -953,9 +1021,21 @@ async def get_or_create_payment_invoice(
     return get_active_payment_invoice(payment_state, period, member_id), True
 
 
-def quote_member_payment_invoice(member, membership_plans, config, now=None):
+def quote_member_payment_invoice(
+    member,
+    membership_plans,
+    config,
+    now=None,
+    period=None,
+):
     """Return the exact amount and pricing snapshot used for an invoice quote."""
-    return _member_invoice_pricing(member, membership_plans, config, now=now)
+    return _member_invoice_pricing(
+        member,
+        membership_plans,
+        config,
+        now=now,
+        period=period,
+    )
 
 
 def _invoice_status_timestamp(value, fallback=None):
@@ -1815,6 +1895,11 @@ def format_personal_payment_reminder(member_name, period, stage, invoice=None):
     if stage == "manual_pilot":
         message = (
             f"{greeting}⚡ Factura de membresía de {month_label}.\n"
+            "Paga esta factura para completar el periodo indicado."
+        )
+    elif stage == "member_request":
+        message = (
+            f"{greeting}⚡ Factura de membresía de {month_label}, solicitada por ti.\n"
             "Paga esta factura para completar el periodo indicado."
         )
     elif stage == "overdue_5d":

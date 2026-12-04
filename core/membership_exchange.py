@@ -1,20 +1,28 @@
 """Exchange-rate retrieval and MXN-to-millisatoshi conversion helpers."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_UP
 import json
 import logging
+import threading
 from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
+from core.community_timezone import get_community_timezone
 from tools.local.data_manager import load_json, save_json
 
 logger = logging.getLogger(__name__)
+_MONTHLY_RATE_LOCK = threading.Lock()
 
 MSATOSHIS_PER_BTC = Decimal("100000000000")
 
 
 class ExchangeRateError(ValueError):
-    """Raised when a usable current exchange rate is unavailable."""
+    """Raised when a usable exchange rate is unavailable."""
+
+
+class MonthlyRateSnapshotExists(ValueError):
+    """Raised when a monthly exchange-rate snapshot already exists."""
 
 
 def _timestamp(now=None):
@@ -139,6 +147,137 @@ class MxnBtcRateProvider:
             },
         )
         return rate
+
+
+def normalize_rate_period(period):
+    """Validate and normalize a monthly billing period as YYYY-MM."""
+    if not isinstance(period, str) or len(period) != 7 or period[4] != "-":
+        raise ValueError("Billing period must use YYYY-MM format.")
+    try:
+        parsed = date.fromisoformat(f"{period}-01")
+    except ValueError:
+        raise ValueError("Billing period must use YYYY-MM format.") from None
+    if parsed.strftime("%Y-%m") != period:
+        raise ValueError("Billing period must use YYYY-MM format.")
+    return period
+
+
+def load_monthly_mxn_btc_rates(file_path):
+    """Load valid first-day exchange-rate snapshots keyed by billing period."""
+    stored = load_json(file_path, {})
+    raw_periods = stored.get("periods") if isinstance(stored, dict) else None
+    if not isinstance(raw_periods, dict):
+        return {}
+
+    snapshots = {}
+    for raw_period, snapshot in raw_periods.items():
+        if not isinstance(snapshot, dict):
+            continue
+        try:
+            period = normalize_rate_period(raw_period)
+            rate = _normalize_rate(snapshot.get("mxn_per_btc"))
+        except (ExchangeRateError, ValueError):
+            continue
+        source = str(snapshot.get("source", "")).strip()
+        if not source or _parse_timestamp(snapshot.get("captured_at")) is None:
+            continue
+        snapshots[period] = {**snapshot, "mxn_per_btc": str(rate)}
+    return snapshots
+
+
+def get_monthly_mxn_btc_rate(file_path, period):
+    """Return a saved monthly snapshot or raise when that period is missing."""
+    normalized_period = normalize_rate_period(period)
+    snapshot = load_monthly_mxn_btc_rates(file_path).get(normalized_period)
+    if snapshot is None:
+        raise ExchangeRateError(
+            f"No first-day exchange-rate snapshot exists for {normalized_period}."
+        )
+    return snapshot
+
+
+def set_monthly_mxn_btc_rate(
+    file_path,
+    period,
+    rate,
+    source,
+    actor_id,
+    now=None,
+    capture_method="manual",
+):
+    """Persist a monthly rate once, refusing to overwrite an existing snapshot."""
+    normalized_period = normalize_rate_period(period)
+    normalized_rate = _normalize_rate(rate)
+    normalized_source = str(source).strip()
+    if not normalized_source:
+        raise ValueError("Exchange-rate source is required.")
+    if len(normalized_source) > 200:
+        raise ValueError("Exchange-rate source must be 200 characters or fewer.")
+
+    with _MONTHLY_RATE_LOCK:
+        stored = load_json(file_path, {})
+        if not isinstance(stored, dict):
+            stored = {}
+        periods = stored.get("periods")
+        if not isinstance(periods, dict):
+            periods = {}
+        if normalized_period in periods:
+            raise MonthlyRateSnapshotExists(
+                f"A first-day rate already exists for {normalized_period}."
+            )
+
+        periods[normalized_period] = {
+            "mxn_per_btc": str(normalized_rate),
+            "source": normalized_source,
+            "captured_at": _timestamp_text(now),
+            "capture_method": capture_method,
+            "actor_id": str(actor_id),
+        }
+        stored["version"] = 1
+        stored["periods"] = periods
+        save_json(file_path, stored, raise_on_error=True)
+        return periods[normalized_period]
+
+
+def _rate_source_label(url):
+    """Return a source label without query parameters that may contain secrets."""
+    parsed = urlsplit(str(url).strip())
+    return f"{parsed.netloc}{parsed.path}" or "configured live exchange-rate source"
+
+
+def capture_monthly_mxn_btc_rate(config, now=None):
+    """Capture the live quote once on the community-local first day of a month."""
+    current_time = _timestamp(now)
+    local_time = current_time.astimezone(get_community_timezone())
+    if local_time.day != 1:
+        return None
+
+    period = local_time.strftime("%Y-%m")
+    cache_file = config.get(
+        "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE",
+        "data/payment_monthly_exchange_rates.json",
+    )
+    if period in load_monthly_mxn_btc_rates(cache_file):
+        return None
+
+    rate_url = config.get("PAYMENT_EXCHANGE_RATE_URL", "")
+    timeout_seconds = int(config.get("PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS", 10))
+    if timeout_seconds <= 0:
+        raise ExchangeRateError("Exchange-rate timeout setting is invalid.")
+    rate = fetch_mxn_per_btc_rate(rate_url, timeout_seconds)
+    try:
+        snapshot = set_monthly_mxn_btc_rate(
+            cache_file,
+            period,
+            rate,
+            _rate_source_label(rate_url),
+            actor_id="automatic",
+            now=current_time,
+            capture_method="automatic",
+        )
+    except MonthlyRateSnapshotExists:
+        return None
+    return {"period": period, **snapshot}
 
 
 def membership_price_mxn(member, plans):

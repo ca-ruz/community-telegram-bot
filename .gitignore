@@ -21,6 +21,7 @@ data/notification_preferences.json
 data/event_registrations.json
 data/imported_events.json
 data/payment_state.json
+data/payment_monthly_exchange_rates.json
 data/membership_plans.json
 data/payment_exchange_rate.json
 data/payment_test_state.json

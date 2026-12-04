@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from core import membership_payments
+from core.membership_exchange import set_monthly_mxn_btc_rate
 from core.membership_payments import (
     PAYMENT_TIMEZONE,
     build_member,
@@ -79,9 +80,21 @@ def test_payment_reminder_creates_invoice_from_member_plan(monkeypatch, tmp_path
         "PAYMENT_INVOICE_EXPIRY_SECONDS": 259200,
         "PAYMENT_EXCHANGE_RATE_URL": "https://example.test/rate",
         "PAYMENT_EXCHANGE_RATE_CACHE_FILE": str(tmp_path / "rate.json"),
+        "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE": str(
+            tmp_path / "monthly_rates.json"
+        ),
         "PAYMENT_REMINDER_HOUR": 9,
         "PAYMENT_ADVANCE_REMINDER_DAYS": 3,
     }
+    for period in ("2026-10", "2026-11"):
+        set_monthly_mxn_btc_rate(
+            config["PAYMENT_MONTHLY_EXCHANGE_RATES_FILE"],
+            period,
+            1_600_000,
+            "test fixture",
+            actor_id="pytest",
+            now=datetime(2026, 11, 1, 10, 0, tzinfo=PAYMENT_TIMEZONE),
+        )
 
     asyncio.run(
         check_payment_reminders(
@@ -99,9 +112,17 @@ def test_payment_reminder_creates_invoice_from_member_plan(monkeypatch, tmp_path
     invoice = state["payment_state"]["periods"]["2026-11"]["members"][
         "member-001"
     ]["payment_invoices"]["integration-hash"]
-    assert invoice["pricing_snapshot"] == {
+    assert {
+        key: value
+        for key, value in invoice["pricing_snapshot"].items()
+        if key != "rate_captured_at"
+    } == {
         "plan": "private_office",
         "quantity": 1.5,
         "amount_mxn": "8250.0",
         "mxn_per_btc": "1600000",
+        "rate_basis": "first_day_snapshot",
+        "rate_date": "2026-11-01",
+        "rate_source": "test fixture",
     }
+    assert invoice["pricing_snapshot"]["rate_captured_at"]

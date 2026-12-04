@@ -40,6 +40,14 @@ from core.membership_pricing import (
     normalize_membership_plan,
     normalize_membership_quantity,
 )
+from core.membership_exchange import (
+    ExchangeRateError,
+    MonthlyRateSnapshotExists,
+    load_monthly_mxn_btc_rates,
+    membership_price_mxn,
+    normalize_rate_period,
+    set_monthly_mxn_btc_rate,
+)
 from core.monthly_calendar import (
     build_monthly_calendar,
     parse_calendar_month,
@@ -65,9 +73,11 @@ from core.payment_test_state import (
 )
 from core.membership_payments import (
     build_member,
+    can_resend_payment_invoice,
     can_manage_payments,
     current_billing_period,
     deliver_member_payment_invoice,
+    format_payment_period,
     get_active_payment_invoice,
     get_or_create_payment_invoice,
     invoice_delivery_key,
@@ -305,11 +315,117 @@ async def help_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, admin_i
         "/coffeehost add | Name | Telegram ID\n"
         "/coffeehost remove | Name or host-id\n"
         "/payments - Revisar el estado de pagos de membresía\n"
+        "<code>/paymentrate list</code> - Consultar los tipos de cambio mensuales\n"
+        "<code>/paymentrate set | AAAA-MM | MXN/BTC | fuente</code> - Registrar un tipo de cambio faltante\n"
         "<code>/paymentrecover member-007 2026-11 confirm-unpaid</code> - Recuperar una liquidación falsa\n"
         "/paymenttest - Crear una factura privada de prueba\n"
         "/broadcast - Send a manual message to all subscribers\n\n"
         "💡 <i>Tip: Puedes responder a un borrador o a un evento seleccionado para editarlo con AI.</i>",
         parse_mode=ParseMode.HTML
+    )
+
+
+async def payment_rate(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    primary_admin_id,
+    payment_admin_id,
+    config,
+):
+    """List or seed a monthly first-day exchange-rate snapshot privately."""
+    user_id = update.effective_user.id
+    if not can_manage_payments(user_id, primary_admin_id, payment_admin_id):
+        await update.message.reply_text(
+            "❌ No tienes permisos para administrar tipos de cambio."
+        )
+        return
+    if not is_private_chat(update):
+        await update.message.reply_text(
+            "❌ Usa este comando en un chat privado con el bot."
+        )
+        return
+
+    raw_arguments = update.message.text.partition(" ")[2].strip()
+    if not raw_arguments or raw_arguments.lower() == "list":
+        snapshots = load_monthly_mxn_btc_rates(
+            config.get(
+                "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE",
+                "data/payment_monthly_exchange_rates.json",
+            )
+        )
+        if not snapshots:
+            await update.message.reply_text(
+                "No hay tipos de cambio mensuales guardados.\n\n"
+                "Uso para registrar uno faltante:\n"
+                "<code>/paymentrate set | AAAA-MM | MXN/BTC | fuente</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        lines = ["<b>Tipos de cambio mensuales guardados</b>"]
+        for period, snapshot in sorted(snapshots.items()):
+            lines.append(
+                f"\n<code>{escape(period)}</code>: "
+                f"<code>{escape(snapshot['mxn_per_btc'])}</code> MXN/BTC"
+                f"\n  Fuente: {escape(str(snapshot.get('source', 'sin fuente')))}"
+                f"\n  Registro: {escape(str(snapshot.get('captured_at', 'sin fecha')))}"
+                f" ({escape(str(snapshot.get('capture_method', 'desconocido')))})"
+                f"\n  Registrado por: {escape(str(snapshot.get('actor_id', 'desconocido')))}"
+            )
+        await update.message.reply_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    parts = [part.strip() for part in raw_arguments.split("|")]
+    if len(parts) != 4 or parts[0].lower() != "set":
+        await update.message.reply_text(
+            "Uso:\n"
+            "<code>/paymentrate list</code>\n"
+            "<code>/paymentrate set | AAAA-MM | MXN/BTC | fuente</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    _, period, rate, source = parts
+    try:
+        period = normalize_rate_period(period)
+        snapshot = set_monthly_mxn_btc_rate(
+            config.get(
+                "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE",
+                "data/payment_monthly_exchange_rates.json",
+            ),
+            period,
+            rate,
+            source,
+            actor_id=user_id,
+        )
+    except MonthlyRateSnapshotExists:
+        await update.message.reply_text(
+            f"❌ Ya existe un tipo de cambio guardado para {escape(period)}. "
+            "No se modificó."
+        )
+        return
+    except (ExchangeRateError, ValueError) as error:
+        await update.message.reply_text(
+            f"❌ No se guardó el tipo de cambio: {escape(str(error))}"
+        )
+        return
+    except Exception:
+        logger.exception("Could not save monthly membership exchange rate.")
+        await update.message.reply_text(
+            "❌ No se pudo guardar el tipo de cambio. No se confirmó ningún cambio."
+        )
+        return
+
+    await update.message.reply_text(
+        f"✅ Tipo de cambio guardado.\n"
+        f"Periodo: {escape(period)}\n"
+        f"Tasa: <code>{escape(snapshot['mxn_per_btc'])}</code> MXN/BTC\n"
+        f"Fuente: {escape(source)}\n"
+        "El registro existente no se puede sobrescribir con este comando.",
+        parse_mode=ParseMode.HTML,
     )
 
 
@@ -854,6 +970,597 @@ async def manage_members(
     )
 
 
+def _member_invoice_request_member(telegram_user_id, state):
+    """Resolve one active registered member and validate their pricing plan."""
+    try:
+        normalized_telegram_id = int(telegram_user_id)
+    except (TypeError, ValueError):
+        return "No se pudo identificar tu cuenta de Telegram.", None
+
+    matches = []
+    for member_id, member in state.get("members", {}).items():
+        if not isinstance(member, dict) or not member.get("active", True):
+            continue
+        try:
+            member_telegram_id = int(member.get("telegram_id"))
+        except (TypeError, ValueError):
+            continue
+        if member_telegram_id == normalized_telegram_id:
+            matches.append((str(member_id), member))
+
+    if not matches:
+        return (
+            "Tu cuenta de Telegram no está vinculada a una membresía activa. "
+            "Contacta al administrador para que revise tu registro.",
+            None,
+        )
+    if len(matches) != 1:
+        logger.error(
+            "Multiple active membership records use Telegram account %s.",
+            normalized_telegram_id,
+        )
+        return (
+            "Tu cuenta está vinculada a más de un registro. "
+            "Contacta al administrador antes de solicitar una factura.",
+            None,
+        )
+
+    member_id, member = matches[0]
+    try:
+        membership_price_mxn(member, state.get("membership_plans", {}))
+    except (TypeError, ValueError):
+        return (
+            "Tu membresía no tiene un plan o cantidad configurados correctamente. "
+            "Contacta al administrador; no se creó ninguna factura.",
+            None,
+        )
+    return None, {"member_id": member_id, "member": member}
+
+
+def _member_invoice_period_options(member_id, payment_state):
+    """Return unpaid and blocked periods for one member from persisted payment state."""
+    periods = payment_state.get("periods", {})
+    if not isinstance(periods, dict):
+        return [], [], []
+
+    unpaid_periods = []
+    paid_periods = []
+    reconciling_periods = []
+    for period in sorted(periods):
+        try:
+            normalized_period = datetime.strptime(str(period), "%Y-%m").strftime("%Y-%m")
+        except (TypeError, ValueError):
+            continue
+        if normalized_period != period:
+            continue
+        period_state = periods[period]
+        records = period_state.get("members", {}) if isinstance(period_state, dict) else {}
+        record = records.get(member_id) if isinstance(records, dict) else None
+        if not isinstance(record, dict):
+            continue
+        if record.get("status") == "paid":
+            paid_periods.append(period)
+            continue
+        invoices = record.get("payment_invoices", {})
+        has_settled_invoice = isinstance(invoices, dict) and any(
+            isinstance(invoice, dict) and invoice.get("state") == "settled"
+            for invoice in invoices.values()
+        )
+        if has_settled_invoice:
+            reconciling_periods.append(period)
+        else:
+            unpaid_periods.append(period)
+    return unpaid_periods, paid_periods, reconciling_periods
+
+
+def _member_invoice_period_keyboard(periods):
+    """Build one private selection button for each available billing period."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            format_payment_period(period),
+            callback_data=f"member_invoice_period:{period}",
+        )]
+        for period in periods
+    ])
+
+
+def _member_invoice_creation_configured(config):
+    """Check that invoice creation and automatic verification are configured."""
+    try:
+        expiry_seconds = int(config.get("PAYMENT_INVOICE_EXPIRY_SECONDS", 0))
+    except (TypeError, ValueError):
+        return False
+    return bool(
+        config.get("PAYMENT_VERIFICATION_ENABLED", False)
+        and str(config.get("PAYMENT_NWC_URI", "")).strip()
+        and expiry_seconds > 0
+    )
+
+
+def _member_invoice_quote_keyboard(period):
+    """Build confirmation and cancellation buttons for a new invoice quote."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "✅ Crear y enviarme la factura",
+                callback_data=f"member_invoice_issue:{period}",
+            ),
+            InlineKeyboardButton(
+                "Cancelar",
+                callback_data=f"member_invoice_abort:{period}",
+            ),
+        ]
+    ])
+
+
+def _format_member_invoice_quote(member, period, amount_msat, snapshot, config):
+    """Format the quote, monthly-rate basis, and configured invoice lifetime."""
+    member_id = str(member.get("member_id", ""))
+    display_name = escape(str(member.get("name", member_id)))
+    plan_label = escape(str(member.get("plan_label", "")))
+    amount_mxn = escape(str(snapshot.get("amount_mxn", "")))
+    amount_sat = amount_msat / 1000
+    try:
+        expiry_seconds = int(config.get("PAYMENT_INVOICE_EXPIRY_SECONDS", 0))
+    except (TypeError, ValueError):
+        expiry_seconds = 0
+    expiry_hours = (expiry_seconds + 3599) // 3600 if expiry_seconds > 0 else 0
+    rate_lines = []
+    if snapshot.get("rate_basis") == "first_day_snapshot":
+        rate_lines.append(
+            "Tipo de cambio del periodo: "
+            f"<code>{escape(str(snapshot.get('mxn_per_btc', '')))}</code> MXN/BTC "
+            f"(01/{escape(period[5:7])}/{escape(period[:4])})"
+        )
+    else:
+        rate_lines.append(
+            "Tipo de cambio actual: "
+            f"<code>{escape(str(snapshot.get('mxn_per_btc', '')))}</code> MXN/BTC"
+        )
+
+    return (
+        "<b>Confirma tu factura de membresía</b>\n\n"
+        f"Miembro: {display_name}\n"
+        f"Periodo: {escape(format_payment_period(period))}\n"
+        f"Plan: {plan_label}\n"
+        f"Precio: MXN {amount_mxn}\n"
+        f"Factura: {amount_sat:,.3f} sats ({amount_msat} msat)\n"
+        + "\n".join(rate_lines)
+        + f"\nVigencia: {expiry_hours} horas desde su creación.\n\n"
+        "Al confirmar, el bot creará y te enviará la factura con QR y texto copiable. "
+        "El vencimiento exacto aparecerá en el mensaje."
+    )
+
+
+async def member_invoice_request(update, context, state, config):
+    """Privately show an active member their unpaid billing periods."""
+    if not is_private_chat(update):
+        await update.message.reply_text(
+            "Por privacidad, abre el chat privado con el bot y usa /invoice allí."
+        )
+        return
+    context.user_data.pop("member_invoice_selection", None)
+    context.user_data.pop("member_invoice_quote", None)
+    if not _member_invoice_creation_configured(config):
+        await update.message.reply_text(
+            "La creación o verificación de facturas está temporalmente desactivada. "
+            "Contacta al administrador."
+        )
+        return
+
+    error, member_info = _member_invoice_request_member(
+        update.effective_user.id,
+        state,
+    )
+    if error:
+        await update.message.reply_text(error)
+        return
+
+    member = member_info["member"]
+    member_id = member_info["member_id"]
+    plans = state.get("membership_plans", {})
+    plan_label = format_membership_plan(member, plans)
+    unpaid_periods, paid_periods, reconciling_periods = (
+        _member_invoice_period_options(member_id, state.get("payment_state", {}))
+    )
+    if not unpaid_periods:
+        messages = []
+        if paid_periods:
+            messages.append(
+                "Periodos registrados como pagados: "
+                + ", ".join(format_payment_period(period) for period in paid_periods)
+                + "."
+            )
+        if reconciling_periods:
+            messages.append(
+                "Hay pagos en proceso de verificación para: "
+                + ", ".join(
+                    format_payment_period(period)
+                    for period in reconciling_periods
+                )
+                + ". No solicites otra factura para esos periodos."
+            )
+        if not messages:
+            messages.append(
+                "No encontramos periodos pendientes asociados a tu membresía. "
+                "Si esperabas una factura, contacta al administrador."
+            )
+        await update.message.reply_text("\n\n".join(messages))
+        return
+
+    reconciliation_note = ""
+    if reconciling_periods:
+        reconciliation_note = (
+            "\n\nTambién hay un pago en verificación para: "
+            + ", ".join(
+                format_payment_period(period)
+                for period in reconciling_periods
+            )
+            + ". No solicites otra factura para esos periodos."
+        )
+    await update.message.reply_text(
+        f"Hola {escape(str(member.get('name', '')))}.\n"
+        f"Plan registrado: {escape(plan_label)}.\n\n"
+        "Elige el periodo que deseas pagar. El bot usará tu plan registrado y "
+        "te mostrará el monto y vencimiento antes de enviar la factura. "
+        "Después podrás pagar escaneando el QR o copiando la factura Lightning. "
+        "No necesitas enviar tu plan, monto ni datos de pago por el chat."
+        f"{reconciliation_note}",
+        reply_markup=_member_invoice_period_keyboard(unpaid_periods),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def handle_member_invoice_period_selection(update, context, state, config):
+    """Revalidate a member-period choice and prepare invoice delivery or a quote."""
+    query = update.callback_query
+    if not is_private_chat(update):
+        await query.answer(
+            "Por privacidad, solicita la factura en el chat privado con el bot.",
+            show_alert=True,
+        )
+        return
+    if not _member_invoice_creation_configured(config):
+        await query.answer(
+            "La solicitud de facturas está temporalmente desactivada.",
+            show_alert=True,
+        )
+        return
+
+    action, separator, period = str(query.data).partition(":")
+    if action != "member_invoice_period" or not separator:
+        await query.answer("La selección no es válida.", show_alert=True)
+        return
+    try:
+        normalized_period = datetime.strptime(period, "%Y-%m").strftime("%Y-%m")
+    except ValueError:
+        await query.answer("El periodo seleccionado no es válido.", show_alert=True)
+        return
+    if normalized_period != period:
+        await query.answer("El periodo seleccionado no es válido.", show_alert=True)
+        return
+
+    error, member_info = _member_invoice_request_member(
+        query.from_user.id,
+        state,
+    )
+    if error:
+        await query.answer(error, show_alert=True)
+        return
+
+    member_id = member_info["member_id"]
+    unpaid_periods, paid_periods, reconciling_periods = (
+        _member_invoice_period_options(member_id, state.get("payment_state", {}))
+    )
+    if period in paid_periods:
+        await query.answer("Este periodo ya aparece pagado.", show_alert=True)
+        await query.edit_message_text(
+            f"{format_payment_period(period)} ya aparece pagado. "
+            "No necesitas otra factura."
+        )
+        return
+    if period in reconciling_periods:
+        await query.answer("El pago sigue en verificación.", show_alert=True)
+        await query.edit_message_text(
+            f"El pago de {format_payment_period(period)} está en verificación. "
+            "No solicites otra factura todavía."
+        )
+        return
+    if period not in unpaid_periods:
+        await query.answer(
+            "Ese periodo ya no está disponible para solicitar una factura.",
+            show_alert=True,
+        )
+        return
+
+    active_invoice = get_active_payment_invoice(
+        state.get("payment_state", {}),
+        period,
+        member_id,
+    )
+    member = member_info["member"]
+    if active_invoice:
+        if not can_resend_payment_invoice(active_invoice):
+            await query.answer(
+                "La factura anterior sigue pendiente de reconciliación.",
+                show_alert=True,
+            )
+            await query.edit_message_text(
+                f"La factura de {format_payment_period(period)} está vencida "
+                "o su estado aún no está confirmado por la cartera. No se creó "
+                "otra factura; inténtalo de nuevo cuando termine la verificación."
+            )
+            return
+        delivered = await deliver_member_payment_invoice(
+            context,
+            int(member["telegram_id"]),
+            str(member.get("name", member_id)),
+            period,
+            "member_request",
+            active_invoice,
+        )
+        await query.answer(
+            "Factura reenviada." if delivered else "No se pudo entregar la factura.",
+            show_alert=not delivered,
+        )
+        await query.edit_message_text(
+            f"{('Te reenviamos' if delivered else 'No pudimos enviarte')} la "
+            f"factura existente de {format_payment_period(period)}. "
+            + (
+                "Es la misma factura, con el mismo monto y vencimiento."
+                if delivered
+                else "No se creó otra. Usa /invoice para volver a intentar el envío."
+            )
+        )
+        return
+
+    now = datetime.now(timezone.utc)
+    try:
+        amount_msat, pricing_snapshot = quote_member_payment_invoice(
+            member,
+            state.get("membership_plans", {}),
+            config,
+            now=now,
+            period=period,
+        )
+    except (ExchangeRateError, ValueError):
+        logger.warning(
+            "Could not quote member-requested invoice for %s in %s.",
+            member_id,
+            period,
+        )
+        await query.answer("No hay precio disponible para emitir la factura.", show_alert=True)
+        await query.edit_message_text(
+            "No se pudo determinar el tipo de cambio requerido. No se creó ninguna "
+            "factura. Contacta al administrador para revisar la tasa guardada."
+        )
+        return
+
+    context.user_data["member_invoice_selection"] = {
+        "member_id": member_id,
+        "period": period,
+    }
+    context.user_data["member_invoice_quote"] = {
+        "member_id": member_id,
+        "period": period,
+        "amount_msat": amount_msat,
+        "pricing_snapshot": pricing_snapshot,
+        "created_at": now.isoformat(),
+    }
+    await query.answer("Revisa el monto antes de continuar.")
+    quote_member = {
+        **member,
+        "member_id": member_id,
+        "plan_label": format_membership_plan(
+            member,
+            state.get("membership_plans", {}),
+        ),
+    }
+    await query.edit_message_text(
+        _format_member_invoice_quote(
+            quote_member,
+            period,
+            amount_msat,
+            pricing_snapshot,
+            config,
+        ),
+        reply_markup=_member_invoice_quote_keyboard(period),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def handle_member_invoice_issue(update, context, state, config):
+    """Revalidate a quote, create or reuse the invoice, and privately deliver it."""
+    query = update.callback_query
+    if not is_private_chat(update):
+        await query.answer("Solicita la factura en el chat privado.", show_alert=True)
+        return
+    if not _member_invoice_creation_configured(config):
+        await query.answer("La creación o verificación de facturas está desactivada.", show_alert=True)
+        return
+
+    action, separator, period = str(query.data).partition(":")
+    if not separator or action not in {"member_invoice_issue", "member_invoice_abort"}:
+        await query.answer("La acción no es válida.", show_alert=True)
+        return
+    try:
+        normalized_period = datetime.strptime(period, "%Y-%m").strftime("%Y-%m")
+    except ValueError:
+        await query.answer("El periodo no es válido.", show_alert=True)
+        return
+    if normalized_period != period:
+        await query.answer("El periodo no es válido.", show_alert=True)
+        return
+
+    selection = context.user_data.get("member_invoice_selection", {})
+    quote = context.user_data.get("member_invoice_quote", {})
+    if selection.get("period") != period or quote.get("period") != period:
+        await query.answer("La cotización venció. Inicia /invoice otra vez.", show_alert=True)
+        return
+    try:
+        quote_created_at = datetime.fromisoformat(quote.get("created_at", ""))
+        if quote_created_at.tzinfo is None:
+            quote_created_at = quote_created_at.replace(tzinfo=timezone.utc)
+        quote_age_seconds = (
+            datetime.now(timezone.utc) - quote_created_at.astimezone(timezone.utc)
+        ).total_seconds()
+    except (TypeError, ValueError):
+        quote_age_seconds = float("inf")
+    if quote_age_seconds < 0 or quote_age_seconds > 600:
+        context.user_data.pop("member_invoice_selection", None)
+        context.user_data.pop("member_invoice_quote", None)
+        await query.answer("La cotización venció. Inicia /invoice otra vez.", show_alert=True)
+        await query.edit_message_text(
+            "La cotización venció y no se creó ninguna factura. Inicia /invoice "
+            "para consultar el precio actualizado."
+        )
+        return
+    if action == "member_invoice_abort":
+        context.user_data.pop("member_invoice_selection", None)
+        context.user_data.pop("member_invoice_quote", None)
+        await query.answer("Solicitud cancelada.")
+        await query.edit_message_text("No se creó ni envió ninguna factura.")
+        return
+
+    member_id = selection.get("member_id")
+    error, member_info = _member_invoice_request_member(
+        query.from_user.id,
+        state,
+    )
+    if error or member_info["member_id"] != member_id:
+        await query.answer(error or "La solicitud ya no coincide con tu cuenta.", show_alert=True)
+        return
+    member = member_info["member"]
+    unpaid_periods, paid_periods, reconciling_periods = (
+        _member_invoice_period_options(member_id, state.get("payment_state", {}))
+    )
+    if period in paid_periods or period not in unpaid_periods:
+        message = (
+            "Este periodo ya aparece pagado."
+            if period in paid_periods
+            else "Este periodo está en verificación o ya no está disponible."
+        )
+        await query.answer(message, show_alert=True)
+        await query.edit_message_text(message + " No se creó una factura nueva.")
+        return
+
+    active_invoice = get_active_payment_invoice(
+        state.get("payment_state", {}), period, member_id
+    )
+    if active_invoice:
+        if not can_resend_payment_invoice(active_invoice):
+            await query.answer("La factura anterior sigue en reconciliación.", show_alert=True)
+            await query.edit_message_text(
+                "La cartera todavía no confirmó el vencimiento. No se creó otra factura."
+            )
+            return
+        invoice = active_invoice
+        created = False
+    else:
+        now = datetime.now(timezone.utc)
+        try:
+            current_quote = quote_member_payment_invoice(
+                member,
+                state.get("membership_plans", {}),
+                config,
+                now=now,
+                period=period,
+            )
+        except (ExchangeRateError, ValueError):
+            logger.warning(
+                "Could not refresh member invoice quote for %s in %s.",
+                member_id,
+                period,
+            )
+            await query.answer("No se pudo validar el precio.", show_alert=True)
+            await query.edit_message_text(
+                "No se creó ninguna factura porque no se pudo validar el tipo de cambio. "
+                "Vuelve a intentarlo más tarde."
+            )
+            return
+
+        expected_quote = (quote.get("amount_msat"), quote.get("pricing_snapshot"))
+        if current_quote != expected_quote:
+            context.user_data["member_invoice_quote"] = {
+                "member_id": member_id,
+                "period": period,
+                "amount_msat": current_quote[0],
+                "pricing_snapshot": current_quote[1],
+                "created_at": now.isoformat(),
+            }
+            quote_member = {
+                **member,
+                "member_id": member_id,
+                "plan_label": format_membership_plan(
+                    member,
+                    state.get("membership_plans", {}),
+                ),
+            }
+            await query.answer("El precio cambió; confirma la cotización actualizada.", show_alert=True)
+            await query.edit_message_text(
+                _format_member_invoice_quote(
+                    quote_member,
+                    period,
+                    current_quote[0],
+                    current_quote[1],
+                    config,
+                ),
+                reply_markup=_member_invoice_quote_keyboard(period),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        invoice, created = await get_or_create_payment_invoice(
+            state["payment_state"],
+            period,
+            member_id,
+            config,
+            now=now,
+            member=member,
+            membership_plans=state.get("membership_plans", {}),
+            expected_pricing_snapshot=quote["pricing_snapshot"],
+        )
+        if invoice is None:
+            await query.answer("No se pudo crear la factura.", show_alert=True)
+            await query.edit_message_text(
+                "No se creó ninguna factura. Puede que exista otra factura sin "
+                "resolver; vuelve a iniciar /invoice para revisar el estado."
+            )
+            return
+        if not created and not can_resend_payment_invoice(invoice):
+            await query.answer("La factura existente sigue en reconciliación.", show_alert=True)
+            await query.edit_message_text(
+                "No se creó ni envió una factura nueva porque el estado anterior "
+                "todavía no está confirmado."
+            )
+            return
+
+    delivered = await deliver_member_payment_invoice(
+        context,
+        int(member["telegram_id"]),
+        str(member.get("name", member_id)),
+        period,
+        "member_request",
+        invoice,
+    )
+    context.user_data.pop("member_invoice_selection", None)
+    context.user_data.pop("member_invoice_quote", None)
+    await query.answer(
+        "Factura enviada." if delivered else "No se pudo entregar la factura.",
+        show_alert=not delivered,
+    )
+    if delivered:
+        await query.edit_message_text(
+            f"Te enviamos la factura de {format_payment_period(period)}. "
+            "El bot verificará el pago automáticamente."
+        )
+    else:
+        await query.edit_message_text(
+            "La factura quedó guardada, pero no se pudo entregar. No se creó otra; "
+            "vuelve a /invoice para reenviar la misma."
+        )
+
+
 def _member_invoice_target(member_id, state, config, period=None):
     """Validate one member-period pilot target without changing payment state."""
     members = state.get("members", {})
@@ -953,6 +1660,7 @@ async def member_invoice_test(
             target["member"],
             state.get("membership_plans", {}),
             config,
+            period=target["period"],
         )
     except Exception:
         logger.exception("Could not quote targeted membership invoice.")
@@ -1066,6 +1774,7 @@ async def handle_member_invoice_confirmation(
             target["member"],
             state.get("membership_plans", {}),
             config,
+            period=target["period"],
         )
     except Exception:
         logger.exception("Could not refresh targeted membership invoice quote.")

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from core import membership_payments
+from core.membership_exchange import set_monthly_mxn_btc_rate
 from core.membership_payments import (
     PAYMENT_TIMEZONE,
     build_member,
@@ -90,7 +91,7 @@ def fake_wallet(monkeypatch):
 
 def _config(tmp_path, mode="pilot", allowlist="member-001"):
     """Build payment settings for an explicitly configured pilot."""
-    return {
+    config = {
         "ENABLE_PAYMENT_REMINDERS": True,
         "PAYMENT_DELIVERY_MODE": mode,
         "PAYMENT_PILOT_MEMBER_IDS": allowlist,
@@ -98,11 +99,23 @@ def _config(tmp_path, mode="pilot", allowlist="member-001"):
         "PAYMENT_VERIFICATION_ENABLED": True,
         "PAYMENT_NWC_URI": NWC_URI,
         "PAYMENT_INVOICE_EXPIRY_SECONDS": 259_200,
+        "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE": str(
+            tmp_path / "monthly_rates.json"
+        ),
         "PAYMENT_REMINDER_HOUR": 9,
         "PAYMENT_ADMIN_ID": 777,
         "MEMBERS_GROUP_ID": -100123,
         "PAYMENT_GROUP_BROADCASTS_ENABLED": True,
     }
+    set_monthly_mxn_btc_rate(
+        config["PAYMENT_MONTHLY_EXCHANGE_RATES_FILE"],
+        "2026-11",
+        1_600_000,
+        "test fixture",
+        actor_id="pytest",
+        now=REMINDER_TIME,
+    )
+    return config
 
 
 def _state():
@@ -167,14 +180,23 @@ def test_pilot_sends_only_one_priced_invoice_and_no_group_or_admin_message(
     assert issued["expiry_seconds"] == 259_200
     assert issued["invoice"].invoice in bot.send_photo.await_args.kwargs["caption"]
     record = _member_record(state)
-    assert record["payment_invoices"][issued["invoice"].payment_hash][
+    pricing_snapshot = record["payment_invoices"][issued["invoice"].payment_hash][
         "pricing_snapshot"
-    ] == {
+    ]
+    assert {
+        key: value
+        for key, value in pricing_snapshot.items()
+        if key != "rate_captured_at"
+    } == {
         "plan": "coworking",
         "quantity": 1,
         "amount_mxn": "1100",
         "mxn_per_btc": "1600000",
+        "rate_basis": "first_day_snapshot",
+        "rate_date": "2026-11-01",
+        "rate_source": "test fixture",
     }
+    assert pricing_snapshot["rate_captured_at"]
     assert "payment_invoices" not in _member_record(state, "member-002")
     saved = load_multi_period_payment_state(config["PAYMENT_STATE_FILE"])
     assert saved["periods"]["2026-11"]["members"]["member-001"][

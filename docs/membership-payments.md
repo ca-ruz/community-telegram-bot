@@ -24,6 +24,7 @@ PAYMENT_NAMED_OVERDUE_REMINDERS_ENABLED=false
 PAYMENT_NWC_URI=
 PAYMENT_EXCHANGE_RATE_URL=https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=mxn
 PAYMENT_EXCHANGE_RATE_CACHE_FILE=data/payment_exchange_rate.json
+PAYMENT_MONTHLY_EXCHANGE_RATES_FILE=data/payment_monthly_exchange_rates.json
 PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS=900
 PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS=10
 PAYMENT_INVOICE_EXPIRY_SECONDS=259200
@@ -71,6 +72,15 @@ hours before privately notifying `PAYMENT_ADMIN_ID`. The follow-up includes a
 `Revisar pagos` button that opens the authorized review screen for the same
 billing period. Set the delay to `0` to send the follow-up during the same
 scheduler check as the public reminder.
+
+The bot captures the first-day MXN/BTC rate on the first day of each month in
+`COMMUNITY_TIMEZONE` and stores it in
+`PAYMENT_MONTHLY_EXCHANGE_RATES_FILE`. The capture job checks hourly. A primary
+or payment administrator can inspect saved rates with `/paymentrate list` and
+manually add a missing historical rate with
+`/paymentrate set | YYYY-MM | MXN/BTC | source`. Existing snapshots cannot be
+overwritten by that command. If a required first-day snapshot is missing, the
+bot refuses to issue an invoice for that period.
 
 ## Initial Setup
 
@@ -173,6 +183,39 @@ results. Passing one member's test is not itself authorization to invoice
 everyone. Enabling `full` delivery requires a separate operational decision:
 clear the pilot allowlist, confirm member consent and all roster/pricing data,
 then monitor the first scheduled delivery and verification cycle.
+
+### Member-Requested Invoices
+
+When invoice verification is enabled and the member has an active roster entry
+with a Telegram ID, configured plan, and quantity, they can open a private chat
+with the bot and send:
+
+```text
+/invoice
+```
+
+The bot identifies the member from their Telegram account and lists only their
+unpaid billing periods. They choose a period, review the membership plan, MXN
+price, exact sats/msat amount, exchange-rate basis, and invoice lifetime, then
+confirm or cancel. A quote expires after ten minutes. The bot creates no
+invoice until the member confirms. A missing monthly rate, invalid member
+record, paid period, or unresolved settlement stops issuance.
+
+Before the first day of the selected billing period, a newly created invoice
+uses the current MXN/BTC rate; its BOLT11 amount remains fixed. On or after the
+first day, a newly created invoice uses that period's saved first-day rate. If
+the bot already has a pending invoice whose saved expiry is still in the
+future, `/invoice` resends that exact invoice and does not refresh its price or
+expiry. A local expiry timestamp by itself never permits a replacement. The
+wallet must explicitly confirm expiry first; the replacement then uses the
+first-day rate when the period has started.
+
+Members can request invoices for separate unpaid periods independently. Each
+invoice is stored under its member and period and is reconciled by the existing
+verification job. Once the wallet confirms settlement with matching invoice
+identity and valid preimage, the bot marks only that period paid and sends the
+usual private confirmation to the member and payment administrators. Invoice
+QR codes and copyable BOLT11 strings are only sent in the member's private chat.
 
 ## Testing NWC Payment Automation
 

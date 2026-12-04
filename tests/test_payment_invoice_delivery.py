@@ -1,7 +1,7 @@
 """Tests for creating and delivering membership payment invoices."""
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,9 +12,12 @@ from core.membership_payments import (
     build_multi_period_payment_state,
     check_payment_reminders,
     check_payment_invoice_status,
+    current_billing_period,
     get_or_create_payment_invoice,
     load_multi_period_payment_state,
+    previous_billing_period,
 )
+from core.membership_exchange import set_monthly_mxn_btc_rate
 from core.nwc_client import NwcInvoice, NwcInvoiceStatus
 
 
@@ -26,7 +29,7 @@ NWC_URI = (
 
 def _config(tmp_path):
     """Build enabled invoice settings for scheduler tests."""
-    return {
+    config = {
         "PAYMENT_DELIVERY_MODE": "full",
         "PAYMENT_GROUP_BROADCASTS_ENABLED": True,
         "PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json"),
@@ -37,9 +40,29 @@ def _config(tmp_path):
         "PAYMENT_EXCHANGE_RATE_CACHE_FILE": str(tmp_path / "rate.json"),
         "PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS": 900,
         "PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS": 10,
+        "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE": str(
+            tmp_path / "monthly_rates.json"
+        ),
         "PAYMENT_REMINDER_HOUR": 9,
         "PAYMENT_ADVANCE_REMINDER_DAYS": 3,
     }
+    periods = {
+        "2026-10",
+        "2026-11",
+        "2026-12",
+        current_billing_period(),
+        previous_billing_period(current_billing_period()),
+    }
+    for period in periods:
+        set_monthly_mxn_btc_rate(
+            config["PAYMENT_MONTHLY_EXCHANGE_RATES_FILE"],
+            period,
+            1_600_000,
+            "test fixture",
+            actor_id="pytest",
+            now=datetime.now(timezone.utc),
+        )
+    return config
 
 
 MEMBERSHIP_PLANS = {
@@ -128,12 +151,20 @@ def test_invoice_creation_is_reused_for_the_same_member_period(monkeypatch, tmp_
     assert len(FakeNwcInvoiceClient.calls) == 1
     assert FakeNwcInvoiceClient.calls[0][0] == 68_750_000
     assert FakeNwcInvoiceClient.calls[0][1] == "Ada - membresía noviembre de 2026"
-    assert first["pricing_snapshot"] == {
+    assert {
+        key: value
+        for key, value in first["pricing_snapshot"].items()
+        if key != "rate_captured_at"
+    } == {
         "plan": "coworking",
         "quantity": 1,
         "amount_mxn": "1100",
         "mxn_per_btc": "1600000",
+        "rate_basis": "first_day_snapshot",
+        "rate_date": "2026-11-01",
+        "rate_source": "test fixture",
     }
+    assert first["pricing_snapshot"]["rate_captured_at"]
 
 
 def test_due_private_reminder_includes_created_invoice(monkeypatch, tmp_path):
