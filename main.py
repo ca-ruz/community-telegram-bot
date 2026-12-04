@@ -9,7 +9,8 @@ from telegram import BotCommand, BotCommandScopeChat
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 from bot.handlers.user import start, menu, subscriptions, meetup, eventos, bitdevs, web, coffee_schedule, button_click
 from bot.handlers.admin import (
-    broadcast, draft, handle_draft_selection, handle_auto_draft, 
+    broadcast, send_test_message, handle_send_test_message_confirmation,
+    draft, handle_draft_selection, handle_auto_draft,
     handle_publish, handle_clear_pending_promo, add_group, remove_group,
     list_groups, list_users, group_notifications, check_prompt, check_prompts, help_admin, pending_promo, status,
     handle_admin_reply, add_event, handle_add_confirm, delete_event, handle_delete_selection,
@@ -432,6 +433,7 @@ def main():
         admin_commands = public_commands + [
             BotCommand("cafe", "Ver turnos de café"),
             BotCommand("broadcast", "Enviar un mensaje"),
+            BotCommand("sendtest", "Enviar mensaje de prueba a un usuario"),
             BotCommand("status", "Ver el estado del bot"),
             BotCommand("groups", "Administrar grupos"),
             BotCommand("groupnotifications", "Configurar categorías de grupos"),
@@ -599,6 +601,14 @@ def main():
     # Admin Command Handlers
     app.add_handler(CommandHandler("broadcast", 
         partial(broadcast, admin_id=CONFIG['ADMIN_ID'], subscribers=STATE['subscribers'])))
+    app.add_handler(CommandHandler(
+        "sendtest",
+        partial(
+            send_test_message,
+            admin_id=CONFIG['ADMIN_ID'],
+            state=STATE,
+        ),
+    ))
     app.add_handler(CommandHandler("status",
         partial(status, admin_id=CONFIG['ADMIN_ID'], state=STATE, config=CONFIG)))
     app.add_handler(CommandHandler("groups",
@@ -764,6 +774,12 @@ def main():
             config=CONFIG,
         ),
         pattern="^manual_cancel_"))
+    app.add_handler(CallbackQueryHandler(
+        partial(
+            handle_send_test_message_confirmation,
+            admin_id=CONFIG['ADMIN_ID'],
+        ),
+        pattern="^sendtest_(?:confirm|cancel):"))
     app.add_handler(CallbackQueryHandler(
         partial(
             handle_payment_review,

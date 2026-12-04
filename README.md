@@ -156,6 +156,7 @@ For additional group privacy, open the bot's conversation with [@BotFather](http
     Links found in the publication text are moved to the end of the caption, after the event details.
     The preview includes **🧪 Enviar prueba**, which sends the flyer only to the administrator's DM without changing reminder state.
 *   `/remind test | event | event-id`: Send a calendar event reminder test only to the administrator's DM. Test delivery does not notify subscribers or groups and does not consume the real reminder state.
+*   `/sendtest <member-id-or-telegram-id> | <message>`: Preview and confirm a test message to exactly one registered member or subscriber. This primary-admin-only command is available in private chat, never targets groups or performs broadcasts, and reports if Telegram rejects delivery. The recipient must be reachable by the bot.
 *   `/pendingpromo`: View and publish the currently staged draft.
 *   `/status`: Check bot health, runtime counts, and read-only detail views.
 *   `/checkprompt`: Show the most recent image prompt.
