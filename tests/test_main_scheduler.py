@@ -90,6 +90,7 @@ def test_main_registers_all_notification_jobs():
 
     assert builder.received_token == "test-token"
     assert application.job_queue.jobs == [
+        {"name": "monthly_rate_snapshot_job", "interval": 3600, "first": 5},
         {"name": "calendar_job", "interval": 1800, "first": 10},
         {"name": "coffee_host_job", "interval": 1800, "first": 20},
         {"name": "manual_promo_job", "interval": 1800, "first": 30},
@@ -118,6 +119,7 @@ def test_main_registers_only_enabled_notification_jobs():
         main.main()
 
     assert application.job_queue.jobs == [
+        {"name": "monthly_rate_snapshot_job", "interval": 3600, "first": 5},
         {"name": "coffee_host_job", "interval": 900, "first": 20},
     ]
 
@@ -167,12 +169,21 @@ def test_main_configures_public_and_admin_command_scopes():
     public_names = [command.command for command in public_commands]
     admin_names = [command.command for command in admin_commands]
 
-    assert public_names == ["menu", "suscripciones", "meetup", "eventos", "bitdevs", "web"]
+    assert public_names == [
+        "menu",
+        "suscripciones",
+        "meetup",
+        "eventos",
+        "bitdevs",
+        "web",
+        "invoice",
+    ]
     assert "events" not in admin_names
     assert "website" not in admin_names
     assert "manualpromo" in admin_names
     assert "groupnotifications" in admin_names
     assert "memberinvoice" in admin_names
+    assert "invoice" in admin_names
     assert "paymentrecover" in admin_names
     assert command_calls[1].kwargs["scope"].chat_id == 42
     registered_commands = [
@@ -180,6 +191,11 @@ def test_main_configures_public_and_admin_command_scopes():
         if getattr(handler, "commands", set()) == {"memberinvoice"}
     ]
     assert len(registered_commands) == 1
+    member_invoice_handlers = [
+        handler for handler in application.handlers
+        if getattr(handler, "commands", set()) == {"invoice"}
+    ]
+    assert len(member_invoice_handlers) == 1
     recovery_handlers = [
         handler for handler in application.handlers
         if getattr(handler, "commands", set()) == {"paymentrecover"}

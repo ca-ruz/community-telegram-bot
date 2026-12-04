@@ -10,6 +10,7 @@ import pytest
 
 from bot.handlers import admin
 from core import membership_payments
+from core.membership_exchange import set_monthly_mxn_btc_rate
 from core.membership_payments import (
     PAYMENT_TIMEZONE,
     build_member,
@@ -113,7 +114,7 @@ def _state(periods=None):
 
 def _config(tmp_path, *, mode="pilot", allowlist="member-001"):
     """Build pilot configuration with scheduled reminders enabled."""
-    return {
+    config = {
         "ENABLE_PAYMENT_REMINDERS": True,
         "PAYMENT_DELIVERY_MODE": mode,
         "PAYMENT_PILOT_MEMBER_IDS": allowlist,
@@ -124,10 +125,31 @@ def _config(tmp_path, *, mode="pilot", allowlist="member-001"):
         "PAYMENT_INVOICE_EXPIRY_SECONDS": 259_200,
         "PAYMENT_EXCHANGE_RATE_URL": "https://example.test/rate",
         "PAYMENT_EXCHANGE_RATE_CACHE_FILE": str(tmp_path / "rate.json"),
+        "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE": str(
+            tmp_path / "monthly_rates.json"
+        ),
         "PAYMENT_REMINDER_HOUR": 9,
         "PAYMENT_ADMIN_ID": 777,
         "MEMBERS_GROUP_ID": -100123,
     }
+    periods = {
+        "2026-10",
+        "2026-11",
+        "2026-12",
+        current_billing_period(),
+        previous_billing_period(current_billing_period()),
+        previous_billing_period(previous_billing_period()),
+    }
+    for period in periods:
+        set_monthly_mxn_btc_rate(
+            config["PAYMENT_MONTHLY_EXCHANGE_RATES_FILE"],
+            period,
+            1_600_000,
+            "test fixture",
+            actor_id="pytest",
+            now=datetime.now(timezone.utc),
+        )
+    return config
 
 
 def _command_update(text, *, user_id=42, chat_type="private"):
