@@ -1,5 +1,6 @@
 import json
 import logging
+import uuid
 from io import BytesIO
 from html import escape
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -110,6 +111,10 @@ from core.chat_scope import is_private_chat
 
 # Initialize logger for this module
 logger = logging.getLogger(__name__)
+
+SENDTEST_PENDING_KEY = "admin_targeted_test_message"
+SENDTEST_CONFIRMATION_TTL_SECONDS = 300
+SENDTEST_MAX_MESSAGE_LENGTH = 3000
 
 def format_manual_promo_preview(promo):
     """Format manual promo metadata and publication text for Telegram preview."""
@@ -319,6 +324,7 @@ async def help_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, admin_i
         "<code>/paymentrate set | AAAA-MM | MXN/BTC | fuente</code> - Registrar un tipo de cambio faltante\n"
         "<code>/paymentrecover member-007 2026-11 confirm-unpaid</code> - Recuperar una liquidación falsa\n"
         "/paymenttest - Crear una factura privada de prueba\n"
+        "/sendtest ID | mensaje - Enviar un mensaje de prueba a un usuario\n"
         "/broadcast - Send a manual message to all subscribers\n\n"
         "💡 <i>Tip: Puedes responder a un borrador o a un evento seleccionado para editarlo con AI.</i>",
         parse_mode=ParseMode.HTML
@@ -3791,6 +3797,203 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE, admin_id
         except: pass
     await update.message.reply_text(f"¡Difundido a {count} usuarios!")
     logger.info(f"Admin {admin_id} sent broadcast to {count} users.")
+
+
+def _resolve_sendtest_recipient(target, state):
+    """Resolve a stable member ID or a known subscriber ID to one user."""
+    members = state.get("members", {})
+    if not isinstance(members, dict):
+        members = {}
+
+    member = members.get(target)
+    if isinstance(member, dict):
+        try:
+            telegram_id = int(member.get("telegram_id"))
+        except (TypeError, ValueError):
+            return "Ese miembro no tiene un ID de Telegram válido.", None
+        if telegram_id <= 0:
+            return "Ese miembro no tiene un ID de Telegram válido.", None
+        return None, {
+            "telegram_id": telegram_id,
+            "label": str(member.get("name") or target),
+            "member_id": target,
+        }
+
+    try:
+        telegram_id = int(target)
+    except (TypeError, ValueError):
+        return "Indica un ID de miembro o Telegram registrado.", None
+    if telegram_id <= 0:
+        return "Solo se permiten usuarios individuales, no grupos.", None
+
+    matching_members = []
+    for member_id, candidate in members.items():
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            candidate_id = int(candidate.get("telegram_id"))
+        except (TypeError, ValueError):
+            continue
+        if candidate_id == telegram_id:
+            matching_members.append((str(member_id), candidate))
+    if len(matching_members) > 1:
+        return "Ese ID de Telegram aparece en varios registros; usa el ID del miembro.", None
+
+    subscriber_ids = set()
+    subscribers = state.get("subscribers", set())
+    if not isinstance(subscribers, (set, list, tuple)):
+        subscribers = ()
+    for subscriber_id in subscribers:
+        try:
+            normalized_id = int(subscriber_id)
+        except (TypeError, ValueError):
+            continue
+        if normalized_id > 0:
+            subscriber_ids.add(normalized_id)
+
+    if matching_members:
+        member_id, candidate = matching_members[0]
+        label = str(candidate.get("name") or member_id)
+        return None, {
+            "telegram_id": telegram_id,
+            "label": label,
+            "member_id": member_id,
+        }
+    if telegram_id not in subscriber_ids:
+        return "Ese usuario no está registrado como miembro ni suscriptor.", None
+
+    metadata = state.get("telegram_metadata", {})
+    users = metadata.get("users", {}) if isinstance(metadata, dict) else {}
+    record = users.get(str(telegram_id), {}) if isinstance(users, dict) else {}
+    label = record.get("display_name") if isinstance(record, dict) else None
+    return None, {
+        "telegram_id": telegram_id,
+        "label": str(label or f"Usuario {telegram_id}"),
+        "member_id": None,
+    }
+
+
+async def send_test_message(update, context, admin_id, state):
+    """Preview one private test message for an explicitly selected user."""
+    if update.effective_user.id != admin_id:
+        return
+    if not is_private_chat(update):
+        await update.message.reply_text(
+            "Por seguridad, usa /sendtest en un chat privado con el bot."
+        )
+        return
+
+    raw_arguments = update.message.text.partition(" ")[2].strip()
+    target, separator, message = raw_arguments.partition("|")
+    target = target.strip()
+    message = message.strip()
+    if not separator or not target or not message:
+        await update.message.reply_text(
+            "Uso: /sendtest ID-de-miembro-o-Telegram | mensaje de prueba"
+        )
+        return
+    if len(message) > SENDTEST_MAX_MESSAGE_LENGTH:
+        await update.message.reply_text(
+            f"El mensaje no puede superar {SENDTEST_MAX_MESSAGE_LENGTH} caracteres."
+        )
+        return
+
+    error, recipient = _resolve_sendtest_recipient(target, state)
+    if error:
+        await update.message.reply_text(error)
+        return
+
+    token = uuid.uuid4().hex[:12]
+    context.user_data[SENDTEST_PENDING_KEY] = {
+        "token": token,
+        "recipient": recipient,
+        "message": message,
+        "created_at": datetime.now(timezone.utc).timestamp(),
+    }
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "✅ Enviar", callback_data=f"sendtest_confirm:{token}"
+            ),
+            InlineKeyboardButton(
+                "Cancelar", callback_data=f"sendtest_cancel:{token}"
+            ),
+        ]
+    ])
+    await update.message.reply_text(
+        "Confirma el envío de este mensaje de prueba.\n\n"
+        f"Destinatario: {recipient['label']}\n"
+        f"ID de Telegram: {recipient['telegram_id']}\n\n"
+        f"Mensaje:\n{message}",
+        reply_markup=keyboard,
+    )
+
+
+async def handle_send_test_message_confirmation(update, context, admin_id):
+    """Send or cancel a pending one-recipient test message confirmation."""
+    query = update.callback_query
+    if query.from_user.id != admin_id:
+        await query.answer("No tienes permisos para esta acción.", show_alert=True)
+        return
+    if not is_private_chat(update):
+        await query.answer(
+            "Esta acción solo se permite en un chat privado.",
+            show_alert=True,
+        )
+        return
+
+    action, separator, token = str(query.data).partition(":")
+    if not separator or action not in {"sendtest_confirm", "sendtest_cancel"}:
+        await query.answer("La confirmación no es válida.", show_alert=True)
+        return
+
+    pending = context.user_data.get(SENDTEST_PENDING_KEY)
+    if not isinstance(pending, dict) or pending.get("token") != token:
+        await query.answer(
+            "La confirmación expiró. Inicia el comando nuevamente.",
+            show_alert=True,
+        )
+        return
+
+    age_seconds = datetime.now(timezone.utc).timestamp() - pending.get("created_at", 0)
+    if age_seconds > SENDTEST_CONFIRMATION_TTL_SECONDS:
+        context.user_data.pop(SENDTEST_PENDING_KEY, None)
+        await query.answer("La confirmación expiró.", show_alert=True)
+        await query.edit_message_text("La confirmación expiró. No se envió el mensaje.")
+        return
+
+    context.user_data.pop(SENDTEST_PENDING_KEY, None)
+    if action == "sendtest_cancel":
+        await query.answer("Envío cancelado.")
+        await query.edit_message_text("Envío cancelado. No se mandó ningún mensaje.")
+        return
+
+    recipient = pending["recipient"]
+    await query.answer("Enviando mensaje…")
+    try:
+        await context.bot.send_message(
+            chat_id=recipient["telegram_id"],
+            text=pending["message"],
+        )
+    except Exception:
+        logger.exception(
+            "Admin test-message delivery failed for Telegram user %s.",
+            recipient["telegram_id"],
+        )
+        await query.edit_message_text(
+            "No se pudo entregar el mensaje por Telegram a "
+            f"{recipient['label']} (ID {recipient['telegram_id']})."
+        )
+        return
+
+    logger.info(
+        "Admin test message accepted by Telegram for user %s.",
+        recipient["telegram_id"],
+    )
+    await query.edit_message_text(
+        "Telegram aceptó el mensaje para "
+        f"{recipient['label']} (ID {recipient['telegram_id']})."
+    )
 
 async def add_group(update: Update, context: ContextTypes.DEFAULT_TYPE, admin_id, state, config):
     """
