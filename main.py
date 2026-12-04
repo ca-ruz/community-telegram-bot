@@ -17,6 +17,7 @@ from bot.handlers.admin import (
     coffee_host, remind, manual_promo, linked_promo, linked_promo_done,
     linked_promo_cancel, handle_admin_photo, monthly_calendar, payments,
     member_invoice_request, handle_member_invoice_period_selection,
+    handle_member_invoice_issue,
     handle_payment_review, handle_payment_period, handle_payment_status,
     payment_recover,
     payment_rate,
@@ -788,6 +789,13 @@ def main():
             config=CONFIG,
         ),
         pattern="^payment_toggle"))
+    app.add_handler(CallbackQueryHandler(
+        partial(
+            handle_member_invoice_issue,
+            state=STATE,
+            config=CONFIG,
+        ),
+        pattern="^member_invoice_(?:issue|abort):"))
     app.add_handler(CallbackQueryHandler(
         partial(
             handle_member_invoice_period_selection,
