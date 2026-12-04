@@ -40,6 +40,13 @@ from core.membership_pricing import (
     normalize_membership_plan,
     normalize_membership_quantity,
 )
+from core.membership_exchange import (
+    ExchangeRateError,
+    MonthlyRateSnapshotExists,
+    load_monthly_mxn_btc_rates,
+    normalize_rate_period,
+    set_monthly_mxn_btc_rate,
+)
 from core.monthly_calendar import (
     build_monthly_calendar,
     parse_calendar_month,
@@ -305,11 +312,117 @@ async def help_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, admin_i
         "/coffeehost add | Name | Telegram ID\n"
         "/coffeehost remove | Name or host-id\n"
         "/payments - Revisar el estado de pagos de membresía\n"
+        "<code>/paymentrate list</code> - Consultar los tipos de cambio mensuales\n"
+        "<code>/paymentrate set | AAAA-MM | MXN/BTC | fuente</code> - Registrar un tipo de cambio faltante\n"
         "<code>/paymentrecover member-007 2026-11 confirm-unpaid</code> - Recuperar una liquidación falsa\n"
         "/paymenttest - Crear una factura privada de prueba\n"
         "/broadcast - Send a manual message to all subscribers\n\n"
         "💡 <i>Tip: Puedes responder a un borrador o a un evento seleccionado para editarlo con AI.</i>",
         parse_mode=ParseMode.HTML
+    )
+
+
+async def payment_rate(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    primary_admin_id,
+    payment_admin_id,
+    config,
+):
+    """List or seed a monthly first-day exchange-rate snapshot privately."""
+    user_id = update.effective_user.id
+    if not can_manage_payments(user_id, primary_admin_id, payment_admin_id):
+        await update.message.reply_text(
+            "❌ No tienes permisos para administrar tipos de cambio."
+        )
+        return
+    if not is_private_chat(update):
+        await update.message.reply_text(
+            "❌ Usa este comando en un chat privado con el bot."
+        )
+        return
+
+    raw_arguments = update.message.text.partition(" ")[2].strip()
+    if not raw_arguments or raw_arguments.lower() == "list":
+        snapshots = load_monthly_mxn_btc_rates(
+            config.get(
+                "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE",
+                "data/payment_monthly_exchange_rates.json",
+            )
+        )
+        if not snapshots:
+            await update.message.reply_text(
+                "No hay tipos de cambio mensuales guardados.\n\n"
+                "Uso para registrar uno faltante:\n"
+                "<code>/paymentrate set | AAAA-MM | MXN/BTC | fuente</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        lines = ["<b>Tipos de cambio mensuales guardados</b>"]
+        for period, snapshot in sorted(snapshots.items()):
+            lines.append(
+                f"\n<code>{escape(period)}</code>: "
+                f"<code>{escape(snapshot['mxn_per_btc'])}</code> MXN/BTC"
+                f"\n  Fuente: {escape(str(snapshot.get('source', 'sin fuente')))}"
+                f"\n  Registro: {escape(str(snapshot.get('captured_at', 'sin fecha')))}"
+                f" ({escape(str(snapshot.get('capture_method', 'desconocido')))})"
+                f"\n  Registrado por: {escape(str(snapshot.get('actor_id', 'desconocido')))}"
+            )
+        await update.message.reply_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    parts = [part.strip() for part in raw_arguments.split("|")]
+    if len(parts) != 4 or parts[0].lower() != "set":
+        await update.message.reply_text(
+            "Uso:\n"
+            "<code>/paymentrate list</code>\n"
+            "<code>/paymentrate set | AAAA-MM | MXN/BTC | fuente</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    _, period, rate, source = parts
+    try:
+        period = normalize_rate_period(period)
+        snapshot = set_monthly_mxn_btc_rate(
+            config.get(
+                "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE",
+                "data/payment_monthly_exchange_rates.json",
+            ),
+            period,
+            rate,
+            source,
+            actor_id=user_id,
+        )
+    except MonthlyRateSnapshotExists:
+        await update.message.reply_text(
+            f"❌ Ya existe un tipo de cambio guardado para {escape(period)}. "
+            "No se modificó."
+        )
+        return
+    except (ExchangeRateError, ValueError) as error:
+        await update.message.reply_text(
+            f"❌ No se guardó el tipo de cambio: {escape(str(error))}"
+        )
+        return
+    except Exception:
+        logger.exception("Could not save monthly membership exchange rate.")
+        await update.message.reply_text(
+            "❌ No se pudo guardar el tipo de cambio. No se confirmó ningún cambio."
+        )
+        return
+
+    await update.message.reply_text(
+        f"✅ Tipo de cambio guardado.\n"
+        f"Periodo: {escape(period)}\n"
+        f"Tasa: <code>{escape(snapshot['mxn_per_btc'])}</code> MXN/BTC\n"
+        f"Fuente: {escape(source)}\n"
+        "El registro existente no se puede sobrescribir con este comando.",
+        parse_mode=ParseMode.HTML,
     )
 
 
