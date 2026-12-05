@@ -737,6 +737,19 @@ def _set_cutover_config(config):
     return config
 
 
+def _freeze_admin_time(monkeypatch, instant):
+    """Freeze invoice-handler time for promotion-window callback tests."""
+    class FrozenDateTime(datetime):
+        """Return one fixed instant to the invoice handlers."""
+
+        @classmethod
+        def now(cls, tz=None):
+            """Return the fixed instant, converted to the requested timezone."""
+            return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(admin, "datetime", FrozenDateTime)
+
+
 def test_december_exception_quote_uses_saved_rate_and_48_hour_expiry(
     fake_wallet, monkeypatch, tmp_path
 ):
@@ -892,6 +905,203 @@ def test_december_rate_choice_rejects_ineligible_period_or_choice(
             period=period,
             rate_choice=rate_choice,
         )
+
+
+@pytest.mark.parametrize(
+    ("rate_choice", "expected_amount", "expected_basis", "expected_label"),
+    [
+        (
+            membership_payments.DECEMBER_RATE_CHOICE_FIRST_DAY,
+            73_333_334,
+            "first_day_exception",
+            "Tipo de cambio especial",
+        ),
+        (
+            membership_payments.DECEMBER_RATE_CHOICE_CURRENT,
+            64_705_883,
+            "current_rate_choice",
+            "Tipo de cambio actual elegido",
+        ),
+    ],
+)
+def test_member_can_choose_december_rate_and_confirm_invoice(
+    fake_wallet,
+    monkeypatch,
+    tmp_path,
+    rate_choice,
+    expected_amount,
+    expected_basis,
+    expected_label,
+):
+    """December members choose a rate before confirming the fixed invoice."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    _seed_rate(config, period, rate=1_500_000)
+    state = _state([period])
+    context = _context()
+    _freeze_admin_time(
+        monkeypatch,
+        datetime(2026, 12, 5, 5, 59, tzinfo=timezone.utc),
+    )
+
+    period_selection = asyncio.run(_select_period(period, context, state, config))
+    buttons = period_selection.callback_query.edit_message_text.await_args.kwargs[
+        "reply_markup"
+    ].inline_keyboard
+    assert [row[0].callback_data for row in buttons] == [
+        f"member_invoice_rate:{period}:december_1",
+        f"member_invoice_rate:{period}:current",
+    ]
+    assert "member_invoice_quote" not in context.user_data
+    assert fake_wallet.created == []
+
+    rate_selection = _callback_update(
+        f"member_invoice_rate:{period}:{rate_choice}"
+    )
+    asyncio.run(
+        admin.handle_member_invoice_period_selection(
+            rate_selection,
+            context,
+            state,
+            config,
+        )
+    )
+    quote = context.user_data["member_invoice_quote"]
+    assert quote["rate_choice"] == rate_choice
+    assert quote["amount_msat"] == expected_amount
+    assert quote["pricing_snapshot"]["rate_basis"] == expected_basis
+    preview_text = rate_selection.callback_query.edit_message_text.await_args.args[0]
+    assert expected_label in preview_text
+    assert "Vigencia: 48 horas" in preview_text
+    assert fake_wallet.created == []
+
+    asyncio.run(_confirm_invoice(period, context, state, config))
+    invoice = get_active_payment_invoice(
+        state["payment_state"], period, "member-001"
+    )
+    assert len(fake_wallet.created) == 1
+    assert fake_wallet.created[0]["invoice"].amount_msat == expected_amount
+    assert fake_wallet.created[0]["expiry_seconds"] == 172800
+    assert invoice["pricing_snapshot"]["rate_choice"] == rate_choice
+    assert invoice["pricing_snapshot"]["rate_basis"] == expected_basis
+
+
+def test_changed_december_current_rate_requires_second_confirmation(
+    fake_wallet, monkeypatch, tmp_path
+):
+    """A changed current-rate quote is refreshed without issuing an invoice."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    _seed_rate(config, period, rate=1_500_000)
+    state = _state([period])
+    context = _context()
+    rates = [1_700_000, 1_800_000, 1_800_000, 1_800_000]
+
+    class SequenceRateProvider:
+        """Return successive current rates for quote and confirmation checks."""
+
+        def __init__(self, *args, **kwargs):
+            """Accept the production provider arguments."""
+
+        def get_rate(self, now=None):
+            """Return the next deterministic rate."""
+            return rates.pop(0)
+
+    monkeypatch.setattr(
+        membership_payments,
+        "MxnBtcRateProvider",
+        SequenceRateProvider,
+    )
+    _freeze_admin_time(
+        monkeypatch,
+        datetime(2026, 12, 5, 5, 59, tzinfo=timezone.utc),
+    )
+
+    asyncio.run(_select_period(period, context, state, config))
+    asyncio.run(
+        admin.handle_member_invoice_period_selection(
+            _callback_update(f"member_invoice_rate:{period}:current"),
+            context,
+            state,
+            config,
+        )
+    )
+    assert context.user_data["member_invoice_quote"]["amount_msat"] == 64_705_883
+
+    first_confirmation = _callback_update(f"member_invoice_issue:{period}")
+    asyncio.run(
+        admin.handle_member_invoice_issue(
+            first_confirmation,
+            context,
+            state,
+            config,
+        )
+    )
+
+    assert fake_wallet.created == []
+    assert context.user_data["member_invoice_quote"]["amount_msat"] == 61_111_112
+    assert "El precio cambió" in first_confirmation.callback_query.answer.await_args.args[0]
+    assert "Tipo de cambio actual elegido" in (
+        first_confirmation.callback_query.edit_message_text.await_args.args[0]
+    )
+
+    asyncio.run(_confirm_invoice(period, context, state, config))
+    invoice = get_active_payment_invoice(
+        state["payment_state"], period, "member-001"
+    )
+    assert len(fake_wallet.created) == 1
+    assert fake_wallet.created[0]["invoice"].amount_msat == 61_111_112
+    assert invoice["pricing_snapshot"]["mxn_per_btc"] == "1800000"
+    assert rates == []
+
+
+def test_december_rate_choice_is_unavailable_for_january_and_after_cutoff(
+    tmp_path
+):
+    """The promotional choice cannot be used for January or after its cutoff."""
+    config = _set_cutover_config(_config(tmp_path))
+    before_cutoff = datetime(2026, 12, 5, 5, 59, tzinfo=timezone.utc)
+    after_cutoff = datetime(2026, 12, 5, 6, 1, tzinfo=timezone.utc)
+
+    assert admin._member_invoice_rate_choice_available(
+        "2026-12", config, before_cutoff
+    )
+    assert not admin._member_invoice_rate_choice_available(
+        "2027-01", config, before_cutoff
+    )
+    assert not admin._member_invoice_rate_choice_available(
+        "2026-12", config, after_cutoff
+    )
+
+
+def test_stale_december_rate_choice_callback_is_rejected_after_cutoff(
+    fake_wallet, monkeypatch, tmp_path
+):
+    """A saved Telegram choice cannot bypass the promotion cutoff."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    state = _state([period])
+    context = _context()
+    _freeze_admin_time(
+        monkeypatch,
+        datetime(2026, 12, 5, 6, 1, tzinfo=timezone.utc),
+    )
+    stale_choice = _callback_update(f"member_invoice_rate:{period}:current")
+
+    asyncio.run(
+        admin.handle_member_invoice_period_selection(
+            stale_choice,
+            context,
+            state,
+            config,
+        )
+    )
+
+    stale_choice.callback_query.answer.assert_awaited_once_with(
+        "La promoción ya no está disponible.",
+        show_alert=True,
+    )
+    assert fake_wallet.created == []
 
 
 def test_weekend_policy_blocks_new_quotes_and_invoice_creation(

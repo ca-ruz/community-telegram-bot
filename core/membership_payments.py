@@ -1955,11 +1955,21 @@ def format_membership_invoice_pricing(pricing_snapshot, amount_msat):
         and first_day_amount is not None
     ):
         rate_date = str(snapshot.get("rate_date", "el día 1"))
-        lines.append(
-            f"Tipo de cambio especial ({rate_date}): "
-            f"MXN {_format_exchange_rate(snapshot.get('first_day_rate_mxn_per_btc'))}/BTC "
-            f"→ {_format_invoice_amount(first_day_amount)}"
-        )
+        if snapshot.get("rate_basis") == "current_rate_choice":
+            lines.extend([
+                f"Tipo de cambio del {rate_date}: "
+                f"MXN {_format_exchange_rate(snapshot.get('first_day_rate_mxn_per_btc'))}/BTC "
+                f"→ {_format_invoice_amount(first_day_amount)}",
+                "Tipo de cambio actual elegido: "
+                f"MXN {_format_exchange_rate(snapshot.get('current_rate_mxn_per_btc'))}/BTC "
+                f"→ {_format_invoice_amount(current_amount)}",
+            ])
+        else:
+            lines.append(
+                f"Tipo de cambio especial ({rate_date}): "
+                f"MXN {_format_exchange_rate(snapshot.get('first_day_rate_mxn_per_btc'))}/BTC "
+                f"→ {_format_invoice_amount(first_day_amount)}"
+            )
     elif current_amount is not None and first_day_amount is not None:
         rate_date = str(snapshot.get("rate_date", "el día 1"))
         lines.extend([

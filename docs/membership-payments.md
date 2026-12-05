@@ -247,6 +247,14 @@ timestamp by itself never permits a replacement. The wallet must explicitly
 confirm expiry first; a replacement recalculates using the current quote and
 the saved first-day snapshot, when available.
 
+During the December 2026 promotion window only, a new December invoice offers
+two rate choices: the saved December 1 rate or the current live rate. The
+selected basis, exact sats amount, and 48-hour expiry are shown before
+confirmation. A current-rate quote is checked again when confirmed; if the
+rate changed, the bot displays the updated quote and requires confirmation
+again. This choice is not offered for January advance invoices or any other
+billing period. Existing invoices are always resent unchanged.
+
 Member invoice delivery includes a QR/details message showing both rate
 calculations, the amount due, their difference, and a public CoinGecko BTC/MXN
 reference. The bot then sends the full Lightning invoice as a separate message

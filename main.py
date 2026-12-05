@@ -835,7 +835,7 @@ def main():
             state=STATE,
             config=CONFIG,
         ),
-        pattern="^member_invoice_period:"))
+        pattern="^member_invoice_(?:period|rate):"))
     app.add_handler(CallbackQueryHandler(
         partial(
             handle_member_invoice_confirmation,
