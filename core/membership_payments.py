@@ -10,6 +10,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from core.group_notification_routing import get_group_targets
 from core.membership_exchange import (
+    ExchangeRateError,
     MxnBtcRateProvider,
     get_monthly_mxn_btc_rate,
     membership_price_mxn,
@@ -826,19 +827,14 @@ def _payment_invoice_settings(config):
 
 
 def _member_invoice_pricing(member, membership_plans, config, now=None, period=None):
-    """Calculate an invoice amount and retain the rate used for that invoice."""
+    """Calculate invoice pricing using the higher current or first-day sat amount."""
     amount_mxn = membership_price_mxn(member, membership_plans)
     rate_snapshot = None
     if period is not None:
         normalized_period = _normalize_period_key(period)
         if normalized_period != period:
             raise ValueError("A valid billing period is required for invoice pricing.")
-        issue_time = now or datetime.now(timezone.utc)
-        if issue_time.tzinfo is None:
-            issue_time = issue_time.replace(tzinfo=timezone.utc)
-        local_date = issue_time.astimezone(get_community_timezone()).date()
-        period_start = datetime.strptime(period, "%Y-%m").date().replace(day=1)
-        if local_date >= period_start:
+        try:
             rate_snapshot = get_monthly_mxn_btc_rate(
                 config.get(
                     "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE",
@@ -846,42 +842,47 @@ def _member_invoice_pricing(member, membership_plans, config, now=None, period=N
                 ),
                 period,
             )
-            rate = rate_snapshot["mxn_per_btc"]
-        else:
-            rate_provider = MxnBtcRateProvider(
-                config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
-                config.get(
-                    "PAYMENT_EXCHANGE_RATE_CACHE_FILE",
-                    "data/payment_exchange_rate.json",
-                ),
-                max_age_seconds=config.get(
-                    "PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS",
-                    900,
-                ),
-                timeout_seconds=config.get("PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS", 10),
-            )
-            rate = rate_provider.get_rate(now)
+        except ExchangeRateError:
+            rate_snapshot = None
+
+    rate_provider = MxnBtcRateProvider(
+        config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
+        config.get(
+            "PAYMENT_EXCHANGE_RATE_CACHE_FILE",
+            "data/payment_exchange_rate.json",
+        ),
+        max_age_seconds=config.get("PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS", 900),
+        timeout_seconds=config.get("PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS", 10),
+    )
+    current_rate = rate_provider.get_rate(now)
+    current_amount_msat = mxn_to_msat(amount_mxn, current_rate)
+    first_day_amount_msat = None
+    rate = current_rate
+    rate_basis = "live_quote_at_creation"
+    if rate_snapshot:
+        first_day_rate = rate_snapshot["mxn_per_btc"]
+        first_day_amount_msat = mxn_to_msat(amount_mxn, first_day_rate)
+        if first_day_amount_msat >= current_amount_msat:
+            rate = first_day_rate
+            rate_basis = "first_day_snapshot"
+        amount_msat = max(current_amount_msat, first_day_amount_msat)
     else:
-        rate_provider = MxnBtcRateProvider(
-            config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
-            config.get(
-                "PAYMENT_EXCHANGE_RATE_CACHE_FILE",
-                "data/payment_exchange_rate.json",
-            ),
-            max_age_seconds=config.get("PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS", 900),
-            timeout_seconds=config.get("PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS", 10),
-        )
-        rate = rate_provider.get_rate(now)
-    amount_msat = mxn_to_msat(amount_mxn, rate)
+        amount_msat = current_amount_msat
+
     pricing_snapshot = {
         "plan": str(member.get("membership_plan", "")),
         "quantity": member.get("membership_quantity", 1),
         "amount_mxn": str(amount_mxn),
         "mxn_per_btc": str(rate),
+        "current_rate_mxn_per_btc": str(current_rate),
+        "current_amount_msat": current_amount_msat,
+        "charged_amount_msat": amount_msat,
+        "rate_basis": rate_basis,
     }
     if rate_snapshot:
         pricing_snapshot.update({
-            "rate_basis": "first_day_snapshot",
+            "first_day_rate_mxn_per_btc": str(rate_snapshot["mxn_per_btc"]),
+            "first_day_amount_msat": first_day_amount_msat,
             "rate_date": f"{period}-01",
             "rate_source": rate_snapshot["source"],
             "rate_captured_at": rate_snapshot["captured_at"],

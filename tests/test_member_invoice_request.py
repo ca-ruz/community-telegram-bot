@@ -387,8 +387,10 @@ def test_member_request_allows_replacement_after_wallet_confirmed_expiry(
     assert len(record["payment_invoices"]) == 2
 
 
-def test_member_request_refuses_missing_monthly_rate_snapshot(fake_wallet, tmp_path):
-    """A missing first-day rate stops issuance rather than using a live quote."""
+def test_member_request_quotes_current_rate_without_monthly_snapshot(
+    fake_wallet, tmp_path
+):
+    """A missing first-day snapshot allows a quote using only the live rate."""
     period = current_billing_period()
     config = _config(tmp_path)
     state = _state([period])
@@ -398,9 +400,13 @@ def test_member_request_refuses_missing_monthly_rate_snapshot(fake_wallet, tmp_p
 
     assert fake_wallet.created == []
     selection.callback_query.edit_message_text.assert_awaited_once()
-    assert "No se creó ninguna factura" in (
+    assert "Confirma tu factura de membresía" in (
         selection.callback_query.edit_message_text.await_args.args[0]
     )
+    snapshot = context.user_data["member_invoice_quote"]["pricing_snapshot"]
+    assert snapshot["rate_basis"] == "live_quote_at_creation"
+    assert snapshot["current_amount_msat"] == snapshot["charged_amount_msat"]
+    assert "first_day_amount_msat" not in snapshot
 
 
 def test_member_request_rejects_ambiguous_identity_and_group_chat(
@@ -573,8 +579,8 @@ def test_changed_live_quote_requires_confirmation_again(monkeypatch, fake_wallet
     assert fake_wallet.created[0]["invoice"].amount_msat == 61_111_112
 
 
-def test_before_period_start_quote_uses_live_rate(monkeypatch, tmp_path):
-    """An early invoice quote uses the current rate, not the first-day snapshot."""
+def test_before_period_start_quote_uses_higher_sats_amount(monkeypatch, tmp_path):
+    """An early quote charges the higher sats amount when a snapshot exists."""
     period = (datetime.now().replace(day=1) + timedelta(days=32)).strftime("%Y-%m")
     config = _config(tmp_path)
     _seed_rate(config, period, rate=1_500_000)
@@ -594,28 +600,29 @@ def test_before_period_start_quote_uses_live_rate(monkeypatch, tmp_path):
         period=period,
     )
 
-    assert amount_msat == 64_705_883
-    assert snapshot["mxn_per_btc"] == "1700000"
-    assert snapshot["rate_basis"] == "live_quote_at_creation"
-    assert snapshot["rate_period"] == period
+    assert amount_msat == 73_333_334
+    assert snapshot["mxn_per_btc"] == "1500000"
+    assert snapshot["current_rate_mxn_per_btc"] == "1700000"
+    assert snapshot["current_amount_msat"] == 64_705_883
+    assert snapshot["first_day_rate_mxn_per_btc"] == "1500000"
+    assert snapshot["first_day_amount_msat"] == 73_333_334
+    assert snapshot["charged_amount_msat"] == 73_333_334
+    assert snapshot["rate_basis"] == "first_day_snapshot"
+    assert snapshot["rate_date"] == f"{period}-01"
 
 
-def test_after_period_start_quote_uses_saved_first_day_rate(
+def test_after_period_start_quote_compares_current_and_saved_rates(
     monkeypatch, tmp_path
 ):
-    """A current-period quote ignores the live provider and uses its snapshot."""
+    """A current-period quote charges the higher sats amount of both rates."""
     period = current_billing_period()
     config = _config(tmp_path)
     _seed_rate(config, period, rate=1_500_000)
 
-    def unexpected_live_rate(*args, **kwargs):
-        """Fail if a live rate is consulted after the period starts."""
-        raise AssertionError("live exchange rate must not be used")
-
     monkeypatch.setattr(
         membership_payments,
         "MxnBtcRateProvider",
-        unexpected_live_rate,
+        FixedRateProvider,
     )
     now = datetime.strptime(f"{period}-02", "%Y-%m-%d").replace(
         tzinfo=timezone.utc
@@ -631,5 +638,76 @@ def test_after_period_start_quote_uses_saved_first_day_rate(
 
     assert amount_msat == 73_333_334
     assert snapshot["mxn_per_btc"] == "1500000"
+    assert snapshot["current_rate_mxn_per_btc"] == "1700000"
+    assert snapshot["current_amount_msat"] == 64_705_883
+    assert snapshot["first_day_rate_mxn_per_btc"] == "1500000"
+    assert snapshot["first_day_amount_msat"] == 73_333_334
+    assert snapshot["charged_amount_msat"] == 73_333_334
     assert snapshot["rate_basis"] == "first_day_snapshot"
     assert snapshot["rate_date"] == f"{period}-01"
+
+
+def test_current_rate_wins_when_it_produces_more_sats(monkeypatch, tmp_path):
+    """A lower current MXN/BTC rate cannot reduce the member's sats due."""
+    period = current_billing_period()
+    config = _config(tmp_path)
+    _seed_rate(config, period, rate=1_500_000)
+
+    class LowerCurrentRateProvider:
+        """Return a current rate that produces a larger sats amount."""
+
+        def __init__(self, *args, **kwargs):
+            """Accept the production rate-provider settings."""
+
+        def get_rate(self, now=None):
+            """Return the test current rate."""
+            return 1_400_000
+
+    monkeypatch.setattr(
+        membership_payments,
+        "MxnBtcRateProvider",
+        LowerCurrentRateProvider,
+    )
+    now = datetime.strptime(f"{period}-02", "%Y-%m-%d").replace(
+        tzinfo=timezone.utc
+    )
+
+    amount_msat, snapshot = quote_member_payment_invoice(
+        build_member("Ada", 101, "coworking"),
+        MEMBERSHIP_PLANS,
+        config,
+        now=now,
+        period=period,
+    )
+
+    assert amount_msat == 78_571_429
+    assert snapshot["mxn_per_btc"] == "1400000"
+    assert snapshot["current_amount_msat"] == 78_571_429
+    assert snapshot["first_day_amount_msat"] == 73_333_334
+    assert snapshot["charged_amount_msat"] == 78_571_429
+    assert snapshot["rate_basis"] == "live_quote_at_creation"
+
+
+def test_missing_first_day_snapshot_uses_only_current_rate(monkeypatch, tmp_path):
+    """A missing first-day snapshot is not treated as a zero-valued rate."""
+    period = (datetime.now().replace(day=1) + timedelta(days=32)).strftime("%Y-%m")
+    config = _config(tmp_path)
+    monkeypatch.setattr(
+        membership_payments,
+        "MxnBtcRateProvider",
+        FixedRateProvider,
+    )
+
+    amount_msat, snapshot = quote_member_payment_invoice(
+        build_member("Ada", 101, "coworking"),
+        MEMBERSHIP_PLANS,
+        config,
+        now=datetime.now(timezone.utc),
+        period=period,
+    )
+
+    assert amount_msat == 64_705_883
+    assert snapshot["current_amount_msat"] == 64_705_883
+    assert snapshot["charged_amount_msat"] == 64_705_883
+    assert "first_day_amount_msat" not in snapshot
+    assert snapshot["rate_basis"] == "live_quote_at_creation"
