@@ -73,6 +73,9 @@ from core.payment_test_state import (
     save_payment_test_state,
 )
 from core.membership_payments import (
+    DECEMBER_PROMO_PERIOD,
+    DECEMBER_RATE_CHOICE_CURRENT,
+    DECEMBER_RATE_CHOICE_FIRST_DAY,
     MEMBERSHIP_INVOICE_EXPIRY_SECONDS,
     MembershipInvoiceRequestsPaused,
     build_member,
@@ -94,6 +97,10 @@ from core.membership_payments import (
     save_payment_state,
     synchronize_multi_period_payment_state,
     recheck_archived_payment_test_invoice,
+)
+from core.membership_invoice_policy import (
+    DECEMBER_EXCEPTION,
+    membership_invoice_policy_for,
 )
 from core.payment_delivery_policy import resolve_payment_delivery_policy
 from core.imported_events import (
@@ -1073,6 +1080,32 @@ def _member_invoice_period_keyboard(periods):
     ])
 
 
+def _member_invoice_rate_choice_keyboard(period):
+    """Build the temporary December promotion exchange-rate choices."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "Tasa del 1 de diciembre",
+            callback_data=(
+                f"member_invoice_rate:{period}:{DECEMBER_RATE_CHOICE_FIRST_DAY}"
+            ),
+        )],
+        [InlineKeyboardButton(
+            "Tasa actual",
+            callback_data=(
+                f"member_invoice_rate:{period}:{DECEMBER_RATE_CHOICE_CURRENT}"
+            ),
+        )],
+    ])
+
+
+def _member_invoice_rate_choice_available(period, config, now=None):
+    """Return whether the temporary rate choice applies to this December invoice."""
+    if period != DECEMBER_PROMO_PERIOD:
+        return False
+    pricing_time = now or datetime.now(timezone.utc)
+    return membership_invoice_policy_for(config, pricing_time) == DECEMBER_EXCEPTION
+
+
 def _member_invoice_creation_configured(config):
     """Check that invoice creation and automatic verification are configured."""
     return bool(
@@ -1229,8 +1262,28 @@ async def handle_member_invoice_period_selection(update, context, state, config)
         )
         return
 
-    action, separator, period = str(query.data).partition(":")
-    if action != "member_invoice_period" or not separator:
+    callback_parts = str(query.data).split(":")
+    action = callback_parts[0]
+    rate_choice = None
+    if action == "member_invoice_period" and len(callback_parts) == 2:
+        period = callback_parts[1]
+    elif action == "member_invoice_rate" and len(callback_parts) == 3:
+        period = callback_parts[1]
+        rate_choice = callback_parts[2]
+        if rate_choice not in {
+            DECEMBER_RATE_CHOICE_FIRST_DAY,
+            DECEMBER_RATE_CHOICE_CURRENT,
+        }:
+            await query.answer("La tasa seleccionada no es válida.", show_alert=True)
+            return
+        if not _member_invoice_rate_choice_available(period, config):
+            await query.answer("La promoción ya no está disponible.", show_alert=True)
+            await query.edit_message_text(
+                "La elección de tipo de cambio solo está disponible para la factura "
+                "de diciembre durante la promoción."
+            )
+            return
+    else:
         await query.answer("La selección no es válida.", show_alert=True)
         return
     try:
@@ -1317,6 +1370,23 @@ async def handle_member_invoice_period_selection(update, context, state, config)
         return
 
     now = datetime.now(timezone.utc)
+    if rate_choice is None and _member_invoice_rate_choice_available(
+        period, config, now
+    ):
+        context.user_data["member_invoice_selection"] = {
+            "member_id": member_id,
+            "period": period,
+        }
+        context.user_data.pop("member_invoice_quote", None)
+        await query.answer("Elige el tipo de cambio para diciembre.")
+        await query.edit_message_text(
+            "Para tu factura de diciembre puedes elegir el tipo de cambio del "
+            "1 de diciembre o el tipo de cambio actual. Después verás el monto "
+            "exacto y podrás confirmar antes de crear la factura.",
+            reply_markup=_member_invoice_rate_choice_keyboard(period),
+        )
+        return
+
     try:
         amount_msat, pricing_snapshot = quote_member_payment_invoice(
             member,
@@ -1324,6 +1394,7 @@ async def handle_member_invoice_period_selection(update, context, state, config)
             config,
             now=now,
             period=period,
+            rate_choice=rate_choice,
         )
     except MembershipInvoiceRequestsPaused:
         message = _member_invoice_paused_message()
@@ -1352,6 +1423,7 @@ async def handle_member_invoice_period_selection(update, context, state, config)
         "period": period,
         "amount_msat": amount_msat,
         "pricing_snapshot": pricing_snapshot,
+        "rate_choice": rate_choice,
         "created_at": now.isoformat(),
     }
     await query.answer("Revisa el monto antes de continuar.")
@@ -1472,6 +1544,7 @@ async def handle_member_invoice_issue(update, context, state, config):
                 config,
                 now=now,
                 period=period,
+                rate_choice=quote.get("rate_choice"),
             )
         except MembershipInvoiceRequestsPaused:
             context.user_data.pop("member_invoice_selection", None)
@@ -1500,6 +1573,7 @@ async def handle_member_invoice_issue(update, context, state, config):
                 "period": period,
                 "amount_msat": current_quote[0],
                 "pricing_snapshot": current_quote[1],
+                "rate_choice": quote.get("rate_choice"),
                 "created_at": now.isoformat(),
             }
             quote_member = {
@@ -1533,6 +1607,7 @@ async def handle_member_invoice_issue(update, context, state, config):
             member=member,
             membership_plans=state.get("membership_plans", {}),
             expected_pricing_snapshot=quote["pricing_snapshot"],
+            rate_choice=quote.get("rate_choice"),
         )
         if invoice is None:
             await query.answer("No se pudo crear la factura.", show_alert=True)
