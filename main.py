@@ -1,6 +1,7 @@
 import asyncio
 import os
 import logging
+from datetime import datetime, timezone
 from functools import partial
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -70,6 +71,7 @@ from tools.local.meetup_ics import (
     DEFAULT_MEETUP_ICS_USER_AGENT,
 )
 from core.community_timezone import configure_community_timezone
+from core.membership_invoice_policy import membership_invoice_policy_summary
 from services.openai_service import OpenAIService
 
 # Load environment
@@ -279,6 +281,17 @@ CONFIG = {
         'PAYMENT_MONTHLY_EXCHANGE_RATES_FILE',
         'data/payment_monthly_exchange_rates.json',
     ),
+    'MEMBERSHIP_INVOICE_EXCEPTION_CUTOFF': os.getenv(
+        'MEMBERSHIP_INVOICE_EXCEPTION_CUTOFF',
+        '2026-12-05T00:00:00',
+    ).strip(),
+    'MEMBERSHIP_INVOICE_NEW_POLICY_START': os.getenv(
+        'MEMBERSHIP_INVOICE_NEW_POLICY_START',
+        '2026-12-07T00:00:00',
+    ).strip(),
+    'MEMBERSHIP_INVOICE_EXCEPTION_EXPIRY_SECONDS': parse_env_int(
+        'MEMBERSHIP_INVOICE_EXCEPTION_EXPIRY_SECONDS', 172800
+    ),
     'PAYMENT_EXCHANGE_RATE_CACHE_FILE': os.getenv(
         'PAYMENT_EXCHANGE_RATE_CACHE_FILE',
         'data/payment_exchange_rate.json',
@@ -338,6 +351,10 @@ CONFIG = {
 }
 
 configure_community_timezone(CONFIG['COMMUNITY_TIMEZONE'])
+logger.info(
+    "%s",
+    membership_invoice_policy_summary(CONFIG, datetime.now(timezone.utc)),
+)
 
 # --- STATE INITIALIZATION & MIGRATION ---
 raw_notified = load_json(CONFIG['PROMOTED_FILE'], {})

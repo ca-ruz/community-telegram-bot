@@ -127,6 +127,8 @@ def test_payment_reminder_creates_invoice_from_member_plan(monkeypatch, tmp_path
         "first_day_rate_mxn_per_btc": "1600000",
         "first_day_amount_msat": 515_625_000,
         "rate_basis": "first_day_snapshot",
+        "invoice_policy": "standard",
+        "invoice_expiry_seconds": 86400,
         "rate_date": "2026-11-01",
         "rate_source": "test fixture",
     }

@@ -201,6 +201,8 @@ def test_pilot_sends_only_one_priced_invoice_and_no_group_or_admin_message(
         "first_day_rate_mxn_per_btc": "1600000",
         "first_day_amount_msat": 68_750_000,
         "rate_basis": "first_day_snapshot",
+        "invoice_policy": "standard",
+        "invoice_expiry_seconds": 86400,
         "rate_date": "2026-11-01",
         "rate_source": "test fixture",
     }

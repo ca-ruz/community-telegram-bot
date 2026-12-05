@@ -74,6 +74,7 @@ from core.payment_test_state import (
 )
 from core.membership_payments import (
     MEMBERSHIP_INVOICE_EXPIRY_SECONDS,
+    MembershipInvoiceRequestsPaused,
     build_member,
     can_resend_payment_invoice,
     can_manage_payments,
@@ -1102,7 +1103,12 @@ def _format_member_invoice_quote(member, period, amount_msat, snapshot, config):
     display_name = escape(str(member.get("name", member_id)))
     plan_label = escape(str(member.get("plan_label", "")))
     amount_mxn = escape(str(snapshot.get("amount_mxn", "")))
-    expiry_seconds = MEMBERSHIP_INVOICE_EXPIRY_SECONDS
+    expiry_seconds = int(
+        snapshot.get(
+            "invoice_expiry_seconds",
+            MEMBERSHIP_INVOICE_EXPIRY_SECONDS,
+        )
+    )
     expiry_hours = (expiry_seconds + 3599) // 3600 if expiry_seconds > 0 else 0
     pricing_lines = format_membership_invoice_pricing(snapshot, amount_msat)
 
@@ -1116,6 +1122,15 @@ def _format_member_invoice_quote(member, period, amount_msat, snapshot, config):
         + f"\nVigencia: {expiry_hours} horas desde su creación.\n\n"
         "Al confirmar, el bot creará y te enviará la factura con QR y texto copiable. "
         "El vencimiento exacto aparecerá en el mensaje."
+    )
+
+
+def _member_invoice_paused_message():
+    """Explain the temporary weekend pause while confirming old invoices remain valid."""
+    return (
+        "Las solicitudes de facturas nuevas están pausadas durante el fin de semana. "
+        "Podrás solicitar otra el lunes. Las facturas que ya recibiste siguen "
+        "vigentes hasta su vencimiento."
     )
 
 
@@ -1310,6 +1325,11 @@ async def handle_member_invoice_period_selection(update, context, state, config)
             now=now,
             period=period,
         )
+    except MembershipInvoiceRequestsPaused:
+        message = _member_invoice_paused_message()
+        await query.answer("Las facturas nuevas están pausadas.", show_alert=True)
+        await query.edit_message_text(message)
+        return
     except (ExchangeRateError, ValueError):
         logger.warning(
             "Could not quote member-requested invoice for %s in %s.",
@@ -1453,6 +1473,13 @@ async def handle_member_invoice_issue(update, context, state, config):
                 now=now,
                 period=period,
             )
+        except MembershipInvoiceRequestsPaused:
+            context.user_data.pop("member_invoice_selection", None)
+            context.user_data.pop("member_invoice_quote", None)
+            message = _member_invoice_paused_message()
+            await query.answer("Las facturas nuevas están pausadas.", show_alert=True)
+            await query.edit_message_text(message)
+            return
         except (ExchangeRateError, ValueError):
             logger.warning(
                 "Could not refresh member invoice quote for %s in %s.",
@@ -1649,6 +1676,9 @@ async def member_invoice_test(
             config,
             period=target["period"],
         )
+    except MembershipInvoiceRequestsPaused:
+        await update.message.reply_text(_member_invoice_paused_message())
+        return
     except Exception:
         logger.exception("Could not quote targeted membership invoice.")
         await update.message.reply_text(
@@ -1763,6 +1793,11 @@ async def handle_member_invoice_confirmation(
             config,
             period=target["period"],
         )
+    except MembershipInvoiceRequestsPaused:
+        context.user_data.pop("member_invoice_quote", None)
+        await query.answer("Las facturas nuevas están pausadas.", show_alert=True)
+        await query.edit_message_text(_member_invoice_paused_message())
+        return
     except Exception:
         logger.exception("Could not refresh targeted membership invoice quote.")
         await query.answer("No se pudo validar el precio. No se creó factura.", show_alert=True)

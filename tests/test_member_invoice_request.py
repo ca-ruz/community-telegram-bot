@@ -20,6 +20,7 @@ from core.membership_payments import (
     current_billing_period,
     deliver_membership_settlement_notifications,
     get_active_payment_invoice,
+    get_or_create_payment_invoice,
     load_multi_period_payment_state,
     quote_member_payment_invoice,
     record_payment_invoice,
@@ -722,4 +723,278 @@ def test_missing_first_day_snapshot_uses_only_current_rate(monkeypatch, tmp_path
     assert snapshot["current_amount_msat"] == 64_705_883
     assert snapshot["charged_amount_msat"] == 64_705_883
     assert "first_day_amount_msat" not in snapshot
+    assert snapshot["rate_basis"] == "live_quote_at_creation"
+
+
+def _set_cutover_config(config):
+    """Configure the December exception and weekend pause for invoice tests."""
+    config.update({
+        "COMMUNITY_TIMEZONE": "America/Mexico_City",
+        "MEMBERSHIP_INVOICE_EXCEPTION_CUTOFF": "2026-12-05T00:00:00",
+        "MEMBERSHIP_INVOICE_NEW_POLICY_START": "2026-12-07T00:00:00",
+        "MEMBERSHIP_INVOICE_EXCEPTION_EXPIRY_SECONDS": 172800,
+    })
+    return config
+
+
+def test_december_exception_quote_uses_saved_rate_and_48_hour_expiry(
+    fake_wallet, monkeypatch, tmp_path
+):
+    """Friday exception quotes use only the stored December 1 rate."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    _seed_rate(config, period, rate=1_500_000)
+
+    class UnexpectedLiveRateProvider:
+        """Fail if exception pricing incorrectly fetches a live quote."""
+
+        def __init__(self, *args, **kwargs):
+            """Accept production provider settings."""
+
+        def get_rate(self, now=None):
+            """Live rates must not affect the December exception."""
+            raise AssertionError("Exception pricing must use the saved rate only.")
+
+    monkeypatch.setattr(
+        membership_payments,
+        "MxnBtcRateProvider",
+        UnexpectedLiveRateProvider,
+    )
+    now = datetime(2026, 12, 5, 5, 59, tzinfo=timezone.utc)
+    amount_msat, snapshot = quote_member_payment_invoice(
+        build_member("Ada", 101, "coworking"),
+        MEMBERSHIP_PLANS,
+        config,
+        now=now,
+        period=period,
+    )
+
+    assert amount_msat == 73_333_334
+    assert snapshot["invoice_policy"] == "december_exception"
+    assert snapshot["rate_basis"] == "first_day_exception"
+    assert snapshot["invoice_expiry_seconds"] == 172800
+    assert snapshot["current_amount_msat"] is None
+
+    state = _state([period])
+    invoice, created = asyncio.run(
+        get_or_create_payment_invoice(
+            state["payment_state"],
+            period,
+            "member-001",
+            config,
+            now=now,
+            member=state["members"]["member-001"],
+            membership_plans=state["membership_plans"],
+        )
+    )
+    assert created is True
+    assert invoice["expires_at"] == fake_wallet.created[0]["invoice"].expires_at
+    assert fake_wallet.created[0]["expiry_seconds"] == 172800
+
+    preview = admin._format_member_invoice_quote(
+        {"member_id": "member-001", "name": "Ada", "plan_label": "Coworking"},
+        period,
+        amount_msat,
+        snapshot,
+        config,
+    )
+    assert "Vigencia: 48 horas" in preview
+    assert "Tipo de cambio especial" in preview
+    assert "Tipo de cambio actual" not in preview
+
+
+def test_weekend_policy_blocks_new_quotes_and_invoice_creation(
+    fake_wallet, monkeypatch, tmp_path
+):
+    """No new member invoice can be quoted or created during the pause."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    _seed_rate(config, period)
+    state = _state([period])
+    now = datetime(2026, 12, 6, 18, 0, tzinfo=timezone.utc)
+
+    with pytest.raises(membership_payments.MembershipInvoiceRequestsPaused):
+        quote_member_payment_invoice(
+            state["members"]["member-001"],
+            state["membership_plans"],
+            config,
+            now=now,
+            period=period,
+        )
+
+    invoice, created = asyncio.run(
+        get_or_create_payment_invoice(
+            state["payment_state"],
+            period,
+            "member-001",
+            config,
+            now=now,
+            member=state["members"]["member-001"],
+            membership_plans=state["membership_plans"],
+        )
+    )
+
+    assert invoice is None
+    assert created is False
+    assert fake_wallet.created == []
+
+    class FrozenDateTime(datetime):
+        """Use the same Sunday instant for handler policy checks."""
+
+        @classmethod
+        def now(cls, tz=None):
+            """Return the test instant in the requested timezone."""
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(admin, "datetime", FrozenDateTime)
+    context = _context()
+    selection = _callback_update("member_invoice_period:2026-12")
+    asyncio.run(
+        admin.handle_member_invoice_period_selection(
+            selection,
+            context,
+            state,
+            config,
+        )
+    )
+    assert "pausadas durante el fin de semana" in (
+        selection.callback_query.edit_message_text.await_args.args[0]
+    )
+
+
+def test_friday_quote_cannot_be_issued_after_cutoff(
+    fake_wallet, monkeypatch, tmp_path
+):
+    """The final confirmation rechecks policy after the user reviews a quote."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    _seed_rate(config, period, rate=1_500_000)
+    monkeypatch.setattr(
+        membership_payments,
+        "MxnBtcRateProvider",
+        FixedRateProvider,
+    )
+    state = _state([period])
+    quote_time = datetime(2026, 12, 5, 5, 57, tzinfo=timezone.utc)
+    amount_msat, snapshot = quote_member_payment_invoice(
+        state["members"]["member-001"],
+        state["membership_plans"],
+        config,
+        now=quote_time,
+        period=period,
+    )
+    context = _context()
+    context.user_data.update({
+        "member_invoice_selection": {
+            "member_id": "member-001",
+            "period": period,
+        },
+        "member_invoice_quote": {
+            "member_id": "member-001",
+            "period": period,
+            "amount_msat": amount_msat,
+            "pricing_snapshot": snapshot,
+            "created_at": quote_time.isoformat(),
+        },
+    })
+    after_cutoff = datetime(2026, 12, 5, 6, 2, tzinfo=timezone.utc)
+
+    class FrozenDateTime(datetime):
+        """Return the five-minute-after-cutoff instant to the callback."""
+
+        @classmethod
+        def now(cls, tz=None):
+            """Return the test instant in the requested timezone."""
+            return after_cutoff.astimezone(tz) if tz else after_cutoff.replace(tzinfo=None)
+
+    monkeypatch.setattr(admin, "datetime", FrozenDateTime)
+    confirmation = _callback_update(f"member_invoice_issue:{period}")
+
+    asyncio.run(
+        admin.handle_member_invoice_issue(
+            confirmation,
+            context,
+            state,
+            config,
+        )
+    )
+
+    assert fake_wallet.created == []
+    assert "pausadas durante el fin de semana" in (
+        confirmation.callback_query.edit_message_text.await_args.args[0]
+    )
+
+
+def test_existing_invoice_remains_reusable_during_weekend_pause(
+    fake_wallet, tmp_path
+):
+    """The cutover never replaces or mutates an already-issued invoice."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    state = _state([period])
+    existing = {
+        "invoice": "lnbc-existing-december-invoice",
+        "payment_hash": "existing-payment-hash",
+        "amount_msat": 73_333_334,
+        "state": "pending",
+        "created_at": "2026-12-04T20:00:00+00:00",
+        "expires_at": 1_800_000_000,
+        "expiry_confirmed": False,
+        "pricing_snapshot": {"rate_basis": "existing-black-friday-rate"},
+    }
+    state["payment_state"] = membership_payments.record_payment_invoice(
+        state["payment_state"],
+        period,
+        "member-001",
+        existing,
+        created_at=existing["created_at"],
+        pricing_snapshot=existing["pricing_snapshot"],
+    )
+    now = datetime(2026, 12, 6, 18, 0, tzinfo=timezone.utc)
+
+    invoice, created = asyncio.run(
+        get_or_create_payment_invoice(
+            state["payment_state"],
+            period,
+            "member-001",
+            config,
+            now=now,
+            member=state["members"]["member-001"],
+            membership_plans=state["membership_plans"],
+        )
+    )
+
+    assert invoice["invoice"] == existing["invoice"]
+    assert invoice["amount_msat"] == existing["amount_msat"]
+    assert invoice["expires_at"] == existing["expires_at"]
+    assert invoice["pricing_snapshot"] == existing["pricing_snapshot"]
+    assert created is False
+    assert fake_wallet.created == []
+
+
+def test_monday_policy_uses_standard_rate_comparison_and_expiry(
+    monkeypatch, tmp_path
+):
+    """Monday quotes resume market comparison with the standard 24-hour life."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    _seed_rate(config, period, rate=1_800_000)
+    monkeypatch.setattr(
+        membership_payments,
+        "MxnBtcRateProvider",
+        FixedRateProvider,
+    )
+    now = datetime(2026, 12, 7, 6, 0, tzinfo=timezone.utc)
+
+    amount_msat, snapshot = quote_member_payment_invoice(
+        build_member("Ada", 101, "coworking"),
+        MEMBERSHIP_PLANS,
+        config,
+        now=now,
+        period=period,
+    )
+
+    assert amount_msat == 64_705_883
+    assert snapshot["invoice_policy"] == "standard"
+    assert snapshot["invoice_expiry_seconds"] == 86400
     assert snapshot["rate_basis"] == "live_quote_at_creation"

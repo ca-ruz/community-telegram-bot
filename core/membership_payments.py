@@ -17,6 +17,14 @@ from core.membership_exchange import (
     membership_price_mxn,
     mxn_to_msat,
 )
+from core.membership_invoice_policy import (
+    DECEMBER_EXCEPTION,
+    REQUESTS_PAUSED,
+    STANDARD_INVOICE_EXPIRY_SECONDS,
+    MembershipInvoiceRequestsPaused,
+    membership_invoice_expiry_seconds,
+    membership_invoice_policy_for,
+)
 from core.nwc_client import NwcInvoiceClient, is_valid_payment_preimage
 from core.notification_preferences import is_notification_enabled
 from core.membership_pricing import normalize_membership_plan, normalize_membership_quantity
@@ -37,7 +45,7 @@ from core.community_timezone import DEFAULT_COMMUNITY_TIMEZONE, get_community_ti
 PRIMARY_ADMIN_ROLE = "primary_admin"
 PAYMENT_ADMIN_ROLE = "payment_admin"
 PAYMENT_STATE_VERSION = 2
-MEMBERSHIP_INVOICE_EXPIRY_SECONDS = 24 * 60 * 60
+MEMBERSHIP_INVOICE_EXPIRY_SECONDS = STANDARD_INVOICE_EXPIRY_SECONDS
 PAYMENT_INVOICE_STATES = frozenset({
     "pending",
     "settled",
@@ -827,6 +835,14 @@ def _payment_invoice_settings(config):
 
 def _member_invoice_pricing(member, membership_plans, config, now=None, period=None):
     """Calculate invoice pricing using the higher current or first-day sat amount."""
+    pricing_time = now or datetime.now(timezone.utc)
+    policy = membership_invoice_policy_for(config, pricing_time)
+    if policy == REQUESTS_PAUSED:
+        raise MembershipInvoiceRequestsPaused(
+            "New membership invoice requests are temporarily paused."
+        )
+
+    expiry_seconds = membership_invoice_expiry_seconds(config, policy)
     amount_mxn = membership_price_mxn(member, membership_plans)
     rate_snapshot = None
     if period is not None:
@@ -844,39 +860,61 @@ def _member_invoice_pricing(member, membership_plans, config, now=None, period=N
         except ExchangeRateError:
             rate_snapshot = None
 
-    rate_provider = MxnBtcRateProvider(
-        config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
-        config.get(
-            "PAYMENT_EXCHANGE_RATE_CACHE_FILE",
-            "data/payment_exchange_rate.json",
-        ),
-        max_age_seconds=config.get("PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS", 900),
-        timeout_seconds=config.get("PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS", 10),
-    )
-    current_rate = rate_provider.get_rate(now)
-    current_amount_msat = mxn_to_msat(amount_mxn, current_rate)
+    if policy == DECEMBER_EXCEPTION and rate_snapshot is None:
+        raise ExchangeRateError(
+            "The December exception requires a saved first-day exchange rate."
+        )
+
+    current_rate = None
+    current_amount_msat = None
+    if policy != DECEMBER_EXCEPTION:
+        rate_provider = MxnBtcRateProvider(
+            config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
+            config.get(
+                "PAYMENT_EXCHANGE_RATE_CACHE_FILE",
+                "data/payment_exchange_rate.json",
+            ),
+            max_age_seconds=config.get("PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS", 900),
+            timeout_seconds=config.get("PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS", 10),
+        )
+        current_rate = rate_provider.get_rate(pricing_time)
+        current_amount_msat = mxn_to_msat(amount_mxn, current_rate)
+
     first_day_amount_msat = None
     rate = current_rate
-    rate_basis = "live_quote_at_creation"
+    rate_basis = (
+        "first_day_exception"
+        if policy == DECEMBER_EXCEPTION
+        else "live_quote_at_creation"
+    )
     if rate_snapshot:
         first_day_rate = rate_snapshot["mxn_per_btc"]
         first_day_amount_msat = mxn_to_msat(amount_mxn, first_day_rate)
-        if first_day_amount_msat >= current_amount_msat:
+        if policy == DECEMBER_EXCEPTION:
+            rate = first_day_rate
+            amount_msat = first_day_amount_msat
+        elif first_day_amount_msat >= current_amount_msat:
             rate = first_day_rate
             rate_basis = "first_day_snapshot"
-        amount_msat = max(current_amount_msat, first_day_amount_msat)
-    else:
+            amount_msat = max(current_amount_msat, first_day_amount_msat)
+        else:
+            amount_msat = max(current_amount_msat, first_day_amount_msat)
+    elif policy != DECEMBER_EXCEPTION:
         amount_msat = current_amount_msat
 
     pricing_snapshot = {
         "plan": str(member.get("membership_plan", "")),
         "quantity": member.get("membership_quantity", 1),
         "amount_mxn": str(amount_mxn),
-        "mxn_per_btc": str(rate),
-        "current_rate_mxn_per_btc": str(current_rate),
+        "mxn_per_btc": str(rate) if rate is not None else None,
+        "current_rate_mxn_per_btc": (
+            str(current_rate) if current_rate is not None else None
+        ),
         "current_amount_msat": current_amount_msat,
         "charged_amount_msat": amount_msat,
         "rate_basis": rate_basis,
+        "invoice_policy": policy,
+        "invoice_expiry_seconds": expiry_seconds,
     }
     if rate_snapshot:
         pricing_snapshot.update({
@@ -956,7 +994,6 @@ async def get_or_create_payment_invoice(
             return None, False
         return active_invoice, False
 
-    connection_uri, expiry_seconds = settings
     if not isinstance(member, dict) or not isinstance(membership_plans, dict):
         logger.warning(
             "Could not price membership invoice for %s in %s: missing member pricing data.",
@@ -965,6 +1002,11 @@ async def get_or_create_payment_invoice(
         )
         return None, False
     try:
+        policy = membership_invoice_policy_for(config, now or datetime.now(timezone.utc))
+        if policy == REQUESTS_PAUSED:
+            return None, False
+        connection_uri, _default_expiry_seconds = settings
+        expiry_seconds = membership_invoice_expiry_seconds(config, policy)
         amount_msat, pricing_snapshot = _member_invoice_pricing(
             member,
             membership_plans,
@@ -1870,7 +1912,17 @@ def format_membership_invoice_pricing(pricing_snapshot, amount_msat):
         snapshot.get("first_day_amount_msat")
     )
     lines = []
-    if current_amount is not None and first_day_amount is not None:
+    if (
+        snapshot.get("invoice_policy") == DECEMBER_EXCEPTION
+        and first_day_amount is not None
+    ):
+        rate_date = str(snapshot.get("rate_date", "el día 1"))
+        lines.append(
+            f"Tipo de cambio especial ({rate_date}): "
+            f"MXN {_format_exchange_rate(snapshot.get('first_day_rate_mxn_per_btc'))}/BTC "
+            f"→ {_format_invoice_amount(first_day_amount)}"
+        )
+    elif current_amount is not None and first_day_amount is not None:
         rate_date = str(snapshot.get("rate_date", "el día 1"))
         lines.extend([
             f"Tipo de cambio del periodo ({rate_date}): "
