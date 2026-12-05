@@ -78,8 +78,10 @@ The bot captures the first-day MXN/BTC rate on the first day of each month in
 or payment administrator can inspect saved rates with `/paymentrate list` and
 manually add a missing historical rate with
 `/paymentrate set | YYYY-MM | MXN/BTC | source`. Existing snapshots cannot be
-overwritten by that command. If a required first-day snapshot is missing, the
-bot refuses to issue an invoice for that period.
+overwritten by that command. When a first-day snapshot is available, invoice
+pricing compares the sats calculated from that snapshot with the current
+MXN/BTC quote and charges the higher sats amount. If no first-day snapshot is
+available, pricing uses the current quote alone.
 
 ## Initial Setup
 
@@ -197,17 +199,25 @@ The bot identifies the member from their Telegram account and lists only their
 unpaid billing periods. They choose a period, review the membership plan, MXN
 price, exact sats/msat amount, exchange-rate basis, and invoice lifetime, then
 confirm or cancel. A quote expires after ten minutes. The bot creates no
-invoice until the member confirms. A missing monthly rate, invalid member
-record, paid period, or unresolved settlement stops issuance.
+invoice until the member confirms. An invalid member record, paid period, or
+unresolved settlement stops issuance.
 
-Before the first day of the selected billing period, a newly created invoice
-uses the current MXN/BTC rate; its BOLT11 amount remains fixed. On or after the
-first day, a newly created invoice uses that period's saved first-day rate. If
-the bot already has a pending invoice whose saved expiry is still in the
-future, `/invoice` resends that exact invoice and does not refresh its price or
-expiry. A local expiry timestamp by itself never permits a replacement. The
-wallet must explicitly confirm expiry first; the replacement then uses the
-first-day rate when the period has started.
+For each new invoice, the bot compares the current MXN/BTC quote with the
+period's saved first-day rate when available and charges the higher sats
+amount. If no first-day snapshot is available, it uses the current quote alone.
+The BOLT11 amount remains fixed after creation. If the bot already has a
+pending invoice whose saved expiry is still in the future, `/invoice` resends
+that exact invoice and does not refresh its price or expiry. A local expiry
+timestamp by itself never permits a replacement. The wallet must explicitly
+confirm expiry first; a replacement recalculates using the current quote and
+the saved first-day snapshot, when available.
+
+Member invoice delivery includes a QR/details message showing both rate
+calculations, the amount due, their difference, and a public CoinGecko BTC/MXN
+reference. The bot then sends the full Lightning invoice as a separate message
+containing only the `lnbc...` string, so copying that message copies only the
+invoice. If QR delivery fails, the details are sent as text followed by the
+invoice-only message.
 
 Members can request invoices for separate unpaid periods independently. Each
 invoice is stored under its member and period and is reconciled by the existing

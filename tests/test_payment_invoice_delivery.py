@@ -14,6 +14,7 @@ from core.membership_payments import (
     check_payment_invoice_status,
     current_billing_period,
     get_or_create_payment_invoice,
+    format_payment_invoice_caption,
     load_multi_period_payment_state,
     previous_billing_period,
 )
@@ -211,12 +212,20 @@ def test_due_private_reminder_includes_created_invoice(monkeypatch, tmp_path):
     )
 
     assert bot.send_photo.await_count == 1
-    assert bot.send_message.await_count == 0
+    assert bot.send_message.await_count == 1
     caption = bot.send_photo.await_args.kwargs["caption"]
     assert "Pago de membresía: noviembre de 2026" in caption
-    assert "68750 sats (68750000 msat)" in caption
+    assert "Monto a pagar: 68750 sats (68750000 msat)" in caption
+    assert "Tipo de cambio del periodo (2026-11-01)" in caption
+    assert "Tipo de cambio actual" in caption
+    assert "Diferencia entre cálculos: 0 sats (0 msat)" in caption
+    assert "https://www.coingecko.com/coins/bitcoin/mxn" in caption
     assert "Expira:" in caption
-    assert "lnbc-test-invoice" in caption
+    assert "lnbc-test-invoice" not in caption
+    assert bot.send_message.await_args.kwargs == {
+        "chat_id": 101,
+        "text": "lnbc-test-invoice",
+    }
     member_state = state["payment_state"]["periods"]["2026-11"]["members"][
         "member-001"
     ]
@@ -226,8 +235,10 @@ def test_due_private_reminder_includes_created_invoice(monkeypatch, tmp_path):
     ]["2026-11"]["personal_reminders_sent"]
 
 
-def test_qr_delivery_falls_back_to_one_text_invoice(monkeypatch, tmp_path):
-    """A photo-delivery failure still sends one copyable invoice message."""
+def test_qr_delivery_falls_back_to_details_and_invoice_only_messages(
+    monkeypatch, tmp_path
+):
+    """A photo failure sends details and an invoice-only copy message."""
     FakeNwcInvoiceClient.calls = []
     monkeypatch.setattr(
         membership_payments,
@@ -265,8 +276,62 @@ def test_qr_delivery_falls_back_to_one_text_invoice(monkeypatch, tmp_path):
     )
 
     assert bot.send_photo.await_count == 1
-    assert bot.send_message.await_count == 1
-    assert "lnbc-test-invoice" in bot.send_message.await_args.kwargs["text"]
+    assert bot.send_message.await_count == 2
+    sent_texts = [call.kwargs["text"] for call in bot.send_message.await_args_list]
+    assert "lnbc-test-invoice" not in sent_texts[0]
+    assert sent_texts[1] == "lnbc-test-invoice"
+    assert "2026-11:daily:2026-11-02:member-001" in state["payment_state"][
+        "periods"
+    ]["2026-11"]["personal_reminders_sent"]
+
+
+def test_copy_message_failure_keeps_delivery_retryable(monkeypatch, tmp_path):
+    """A missing invoice-only message does not mark the reminder as delivered."""
+    FakeNwcInvoiceClient.calls = []
+    monkeypatch.setattr(
+        membership_payments,
+        "NwcInvoiceClient",
+        FakeNwcInvoiceClient,
+    )
+    monkeypatch.setattr(
+        membership_payments,
+        "MxnBtcRateProvider",
+        FakeMxnBtcRateProvider,
+    )
+    config = _config(tmp_path)
+    member = build_member("Ada", 101, "coworking")
+    state = {
+        "members": {"member-001": member},
+        "membership_plans": MEMBERSHIP_PLANS,
+        "notification_preferences": {"101": {"payments": True}},
+        "payment_state": build_multi_period_payment_state(
+            {"member-001": member}, ["2026-11"]
+        ),
+    }
+    failed_bot = SimpleNamespace(
+        send_photo=AsyncMock(),
+        send_message=AsyncMock(side_effect=RuntimeError("copy delivery failed")),
+    )
+    context = SimpleNamespace(bot=failed_bot)
+    now = datetime(2026, 11, 2, 10, 0, tzinfo=PAYMENT_TIMEZONE)
+
+    asyncio.run(check_payment_reminders(context, config, state, now=now))
+
+    reminders = state["payment_state"]["periods"]["2026-11"][
+        "personal_reminders_sent"
+    ]
+    assert reminders == {}
+    assert len(FakeNwcInvoiceClient.calls) == 1
+    failed_bot.send_message.assert_awaited_once()
+
+    retry_bot = SimpleNamespace(send_photo=AsyncMock(), send_message=AsyncMock())
+    asyncio.run(
+        check_payment_reminders(SimpleNamespace(bot=retry_bot), config, state, now=now)
+    )
+
+    assert len(FakeNwcInvoiceClient.calls) == 1
+    assert retry_bot.send_photo.await_count == 1
+    assert retry_bot.send_message.await_args.kwargs["text"] == "lnbc-test-invoice"
     assert "2026-11:daily:2026-11-02:member-001" in state["payment_state"][
         "periods"
     ]["2026-11"]["personal_reminders_sent"]
@@ -314,7 +379,38 @@ def test_multiple_private_periods_get_separate_qr_messages(monkeypatch, tmp_path
     captions = [call.kwargs["caption"] for call in bot.send_photo.await_args_list]
     assert any("noviembre de 2026" in caption for caption in captions)
     assert any("diciembre de 2026" in caption for caption in captions)
-    assert bot.send_message.await_count == 0
+    assert bot.send_message.await_count == 2
+    assert [call.kwargs["text"] for call in bot.send_message.await_args_list] == [
+        "lnbc-test-invoice",
+        "lnbc-test-invoice",
+    ]
+
+
+def test_invoice_caption_explains_current_and_first_day_sat_amounts():
+    """Invoice details show both calculations, the charge, and rate reference."""
+    caption = format_payment_invoice_caption(
+        "2026-11",
+        {
+            "invoice": "lnbc-copy-only-test",
+            "amount_msat": 73_333_334,
+            "expires_at": 1_800_000_000,
+            "pricing_snapshot": {
+                "current_rate_mxn_per_btc": "1700000",
+                "current_amount_msat": 64_705_883,
+                "first_day_rate_mxn_per_btc": "1500000",
+                "first_day_amount_msat": 73_333_334,
+                "rate_date": "2026-11-01",
+            },
+        },
+    )
+
+    assert "MXN 1,500,000.00/BTC" in caption
+    assert "73333.334 sats (73333334 msat)" in caption
+    assert "64705.883 sats (64705883 msat)" in caption
+    assert "Diferencia entre cálculos: 8627.451 sats (8627451 msat)" in caption
+    assert "Monto a pagar: 73333.334 sats (73333334 msat)" in caption
+    assert "https://www.coingecko.com/coins/bitcoin/mxn" in caption
+    assert "lnbc-copy-only-test" not in caption
 
 
 def test_public_payment_reminder_never_includes_invoice(monkeypatch, tmp_path):
@@ -540,10 +636,17 @@ def test_invoice_is_persisted_before_private_delivery(monkeypatch, tmp_path):
         persisted = load_multi_period_payment_state(config["PAYMENT_STATE_FILE"])
         saved = persisted["periods"]["2026-11"]["members"]["member-001"]
         assert saved["active_invoice_payment_hash"] == "hash-test-invoice"
-        assert "lnbc-test-invoice" in kwargs["caption"]
+        assert "lnbc-test-invoice" not in kwargs["caption"]
+
+    async def inspect_copy_message(**kwargs):
+        """Assert the separate copy message contains only the BOLT11 string."""
+        persisted = load_multi_period_payment_state(config["PAYMENT_STATE_FILE"])
+        saved = persisted["periods"]["2026-11"]["members"]["member-001"]
+        assert saved["active_invoice_payment_hash"] == "hash-test-invoice"
+        assert kwargs["text"] == "lnbc-test-invoice"
 
     bot = SimpleNamespace(
-        send_message=AsyncMock(),
+        send_message=AsyncMock(side_effect=inspect_copy_message),
         send_photo=AsyncMock(side_effect=inspect_delivery),
     )
     member = build_member("Ada", 101, "coworking")
@@ -562,7 +665,7 @@ def test_invoice_is_persisted_before_private_delivery(monkeypatch, tmp_path):
     ))
 
     assert bot.send_photo.await_count == 1
-    assert bot.send_message.await_count == 0
+    assert bot.send_message.await_count == 1
 
 
 def test_failed_delivery_reuses_saved_invoice_after_restart(monkeypatch, tmp_path):
@@ -596,7 +699,8 @@ def test_failed_delivery_reuses_saved_invoice_after_restart(monkeypatch, tmp_pat
 
     assert len(FakeNwcInvoiceClient.calls) == 1
     assert retry_bot.send_photo.await_count == 1
-    assert retry_bot.send_message.await_count == 0
+    assert retry_bot.send_message.await_count == 1
+    assert retry_bot.send_message.await_args.kwargs["text"] == "lnbc-test-invoice"
     period_state = state["payment_state"]["periods"]["2026-11"]
     assert "2026-11:daily:2026-11-02:member-001" in period_state[
         "personal_reminders_sent"

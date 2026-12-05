@@ -4,6 +4,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -44,6 +45,7 @@ PAYMENT_INVOICE_STATES = frozenset({
     "failed",
     "unmatched",
 })
+BITCOIN_MXN_RATE_URL = "https://www.coingecko.com/coins/bitcoin/mxn"
 logger = logging.getLogger(__name__)
 PAYMENT_TIMEZONE = ZoneInfo(DEFAULT_COMMUNITY_TIMEZONE)
 PAYMENT_MONTHS = (
@@ -1847,6 +1849,57 @@ def _format_invoice_amount(amount_msat):
     return f"{sats_label} sats ({normalized_amount} msat)"
 
 
+def _format_exchange_rate(rate):
+    """Format an MXN/BTC rate with separators for quick visual comparison."""
+    try:
+        normalized_rate = Decimal(str(rate))
+    except (InvalidOperation, TypeError, ValueError):
+        return "no disponible"
+    if not normalized_rate.is_finite() or normalized_rate <= 0:
+        return "no disponible"
+    return f"{normalized_rate:,.2f}"
+
+
+def format_membership_invoice_pricing(pricing_snapshot, amount_msat):
+    """Format the rate comparison and exact amount due for an invoice."""
+    snapshot = pricing_snapshot if isinstance(pricing_snapshot, dict) else {}
+    current_amount = _normalize_invoice_integer(
+        snapshot.get("current_amount_msat")
+    )
+    first_day_amount = _normalize_invoice_integer(
+        snapshot.get("first_day_amount_msat")
+    )
+    lines = []
+    if current_amount is not None and first_day_amount is not None:
+        rate_date = str(snapshot.get("rate_date", "el día 1"))
+        lines.extend([
+            f"Tipo de cambio del periodo ({rate_date}): "
+            f"MXN {_format_exchange_rate(snapshot.get('first_day_rate_mxn_per_btc'))}/BTC "
+            f"→ {_format_invoice_amount(first_day_amount)}",
+            "Tipo de cambio actual: "
+            f"MXN {_format_exchange_rate(snapshot.get('current_rate_mxn_per_btc'))}/BTC "
+            f"→ {_format_invoice_amount(current_amount)}",
+        ])
+        difference = abs(current_amount - first_day_amount)
+        lines.append(
+            "Diferencia entre cálculos: "
+            + (_format_invoice_amount(difference) if difference else "0 sats (0 msat)")
+        )
+    else:
+        current_rate = snapshot.get("current_rate_mxn_per_btc")
+        if current_rate is not None:
+            lines.append(
+                "Tipo de cambio actual: "
+                f"MXN {_format_exchange_rate(current_rate)}/BTC"
+            )
+
+    lines.extend([
+        f"Monto a pagar: {_format_invoice_amount(amount_msat)}",
+        f"Consulta el precio BTC/MXN: {BITCOIN_MXN_RATE_URL}",
+    ])
+    return lines
+
+
 def _format_invoice_expiry(expires_at):
     """Format an invoice expiry timestamp in the community timezone."""
     normalized_expiry = _normalize_invoice_integer(expires_at)
@@ -1863,17 +1916,19 @@ def _format_invoice_expiry(expires_at):
 
 
 def format_payment_invoice_caption(period, invoice):
-    """Build a QR caption with payment details and a copyable invoice."""
+    """Build the QR caption with payment details, excluding the invoice string."""
     invoice_value = _invoice_field(invoice, "invoice") if invoice else None
     if not invoice_value:
         return None
+    pricing_snapshot = _invoice_field(invoice, "pricing_snapshot", {})
+    amount_msat = _invoice_field(invoice, "amount_msat")
     return "\n".join([
         f"💳 Pago de membresía: {format_payment_period(period)}",
-        f"Monto: {_format_invoice_amount(_invoice_field(invoice, 'amount_msat'))}",
         f"Expira: {_format_invoice_expiry(_invoice_field(invoice, 'expires_at'))}",
         "",
-        "Escanea el código QR o copia esta factura Lightning:",
-        str(invoice_value),
+        *format_membership_invoice_pricing(pricing_snapshot, amount_msat),
+        "",
+        "Escanea el código QR. La factura en texto llega en el siguiente mensaje.",
     ])
 
 
@@ -2209,6 +2264,10 @@ async def deliver_member_payment_invoice(
     invoice,
 ):
     """Send one member's invoice using the production QR/text fallback path."""
+    invoice_value = _invoice_field(invoice, "invoice")
+    if not isinstance(invoice_value, str) or not invoice_value:
+        logger.warning("Cannot deliver membership invoice without invoice text.")
+        return False
     message_text = format_personal_payment_invoice_message(
         member_name,
         period,
@@ -2221,10 +2280,9 @@ async def deliver_member_payment_invoice(
             raise RuntimeError("Telegram bot does not support photo delivery")
         await send_photo(
             chat_id=telegram_id,
-            photo=build_invoice_qr(_invoice_field(invoice, "invoice")),
+            photo=build_invoice_qr(invoice_value),
             caption=message_text,
         )
-        return True
     except Exception:
         logger.exception(
             "Failed to send membership invoice QR to %s for %s; using text fallback.",
@@ -2236,14 +2294,27 @@ async def deliver_member_payment_invoice(
                 chat_id=telegram_id,
                 text=message_text,
             )
-            return True
         except Exception:
             logger.exception(
-                "Failed to send membership invoice to %s for %s.",
+                "Failed to send membership invoice details to %s for %s.",
                 telegram_id,
                 period,
             )
             return False
+
+    try:
+        await context.bot.send_message(
+            chat_id=telegram_id,
+            text=invoice_value,
+        )
+    except Exception:
+        logger.exception(
+            "Failed to send copyable membership invoice text to %s for %s.",
+            telegram_id,
+            period,
+        )
+        return False
+    return True
 
 
 async def _check_multi_period_payment_reminders(context, config, state, now, policy):

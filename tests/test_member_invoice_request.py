@@ -215,10 +215,14 @@ def test_member_invoice_request_creates_sends_and_verifies_one_invoice(
     selection = asyncio.run(_select_period(period, context, state, config))
     preview = context.user_data["member_invoice_quote"]
     assert preview["pricing_snapshot"]["rate_basis"] == "first_day_snapshot"
-    assert "MXN 1100" in selection.callback_query.edit_message_text.await_args.args[0]
-    assert "Vigencia: 24 horas" in (
-        selection.callback_query.edit_message_text.await_args.args[0]
-    )
+    preview_text = selection.callback_query.edit_message_text.await_args.args[0]
+    assert "MXN 1100" in preview_text
+    assert "Monto a pagar" in preview_text
+    assert "Tipo de cambio del periodo" in preview_text
+    assert "Tipo de cambio actual" in preview_text
+    assert "Diferencia entre cálculos" in preview_text
+    assert "https://www.coingecko.com/coins/bitcoin/mxn" in preview_text
+    assert "Vigencia: 24 horas" in preview_text
     assert fake_wallet.created == []
 
     confirmation = _callback_update(f"member_invoice_issue:{period}")
@@ -236,9 +240,13 @@ def test_member_invoice_request_creates_sends_and_verifies_one_invoice(
     assert invoice_record["pricing_snapshot"]["rate_date"] == f"{period}-01"
     context.bot.send_photo.assert_awaited_once()
     assert context.bot.send_photo.await_args.kwargs["chat_id"] == 101
-    assert "lnbc-member-request-1" in context.bot.send_photo.await_args.kwargs[
+    assert "lnbc-member-request-1" not in context.bot.send_photo.await_args.kwargs[
         "caption"
     ]
+    assert context.bot.send_message.await_args.kwargs == {
+        "chat_id": 101,
+        "text": "lnbc-member-request-1",
+    }
 
     state["payment_state"] = load_multi_period_payment_state(
         config["PAYMENT_STATE_FILE"]
@@ -270,7 +278,7 @@ def test_member_invoice_request_creates_sends_and_verifies_one_invoice(
     settlement_chats = [
         call.kwargs["chat_id"] for call in context.bot.send_message.await_args_list
     ]
-    assert settlement_chats == [101, 42, 777]
+    assert settlement_chats == [101, 101, 101, 42, 777]
 
 
 def test_member_can_request_distinct_invoices_for_two_unpaid_periods(

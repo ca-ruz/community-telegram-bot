@@ -82,6 +82,7 @@ from core.membership_payments import (
     format_payment_period,
     get_active_payment_invoice,
     get_or_create_payment_invoice,
+    format_membership_invoice_pricing,
     invoice_delivery_key,
     next_billing_period,
     next_member_id,
@@ -1101,21 +1102,9 @@ def _format_member_invoice_quote(member, period, amount_msat, snapshot, config):
     display_name = escape(str(member.get("name", member_id)))
     plan_label = escape(str(member.get("plan_label", "")))
     amount_mxn = escape(str(snapshot.get("amount_mxn", "")))
-    amount_sat = amount_msat / 1000
     expiry_seconds = MEMBERSHIP_INVOICE_EXPIRY_SECONDS
     expiry_hours = (expiry_seconds + 3599) // 3600 if expiry_seconds > 0 else 0
-    rate_lines = []
-    if snapshot.get("rate_basis") == "first_day_snapshot":
-        rate_lines.append(
-            "Tipo de cambio del periodo: "
-            f"<code>{escape(str(snapshot.get('mxn_per_btc', '')))}</code> MXN/BTC "
-            f"(01/{escape(period[5:7])}/{escape(period[:4])})"
-        )
-    else:
-        rate_lines.append(
-            "Tipo de cambio actual: "
-            f"<code>{escape(str(snapshot.get('mxn_per_btc', '')))}</code> MXN/BTC"
-        )
+    pricing_lines = format_membership_invoice_pricing(snapshot, amount_msat)
 
     return (
         "<b>Confirma tu factura de membresía</b>\n\n"
@@ -1123,8 +1112,7 @@ def _format_member_invoice_quote(member, period, amount_msat, snapshot, config):
         f"Periodo: {escape(format_payment_period(period))}\n"
         f"Plan: {plan_label}\n"
         f"Precio: MXN {amount_mxn}\n"
-        f"Factura: {amount_sat:,.3f} sats ({amount_msat} msat)\n"
-        + "\n".join(rate_lines)
+        + "\n".join(escape(line) for line in pricing_lines)
         + f"\nVigencia: {expiry_hours} horas desde su creación.\n\n"
         "Al confirmar, el bot creará y te enviará la factura con QR y texto copiable. "
         "El vencimiento exacto aparecerá en el mensaje."
