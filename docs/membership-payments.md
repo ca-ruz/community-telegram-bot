@@ -30,7 +30,17 @@ PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS=10
 PAYMENT_TEST_INVOICE_AMOUNT_SATS=100
 PAYMENT_TEST_STATE_FILE=data/payment_test_state.json
 PAYMENT_VERIFICATION_POLL_INTERVAL_SECONDS=300
+MEMBERSHIP_INVOICE_EXCEPTION_CUTOFF=2026-12-05T00:00:00
+MEMBERSHIP_INVOICE_NEW_POLICY_START=2026-12-07T00:00:00
+MEMBERSHIP_INVOICE_EXCEPTION_EXPIRY_SECONDS=172800
 ```
+
+The December 2026 invoice policy boundaries are local datetimes interpreted in
+`COMMUNITY_TIMEZONE`. The exception cutoff defaults to Friday, December 4 at
+11:59 p.m.; requests are paused until the new policy starts Monday, December 7
+at midnight. The exception invoice lifetime defaults to 48 hours. These values
+are temporary cutover settings and should be updated or removed after the
+December transition.
 
 `TELEGRAM_ADMIN_ID` is the primary administrator. That account and
 `PAYMENT_ADMIN_ID` may manage payment records. `MEMBERS_GROUP_ID` is the

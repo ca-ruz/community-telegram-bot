@@ -279,6 +279,17 @@ CONFIG = {
         'PAYMENT_MONTHLY_EXCHANGE_RATES_FILE',
         'data/payment_monthly_exchange_rates.json',
     ),
+    'MEMBERSHIP_INVOICE_EXCEPTION_CUTOFF': os.getenv(
+        'MEMBERSHIP_INVOICE_EXCEPTION_CUTOFF',
+        '2026-12-05T00:00:00',
+    ).strip(),
+    'MEMBERSHIP_INVOICE_NEW_POLICY_START': os.getenv(
+        'MEMBERSHIP_INVOICE_NEW_POLICY_START',
+        '2026-12-07T00:00:00',
+    ).strip(),
+    'MEMBERSHIP_INVOICE_EXCEPTION_EXPIRY_SECONDS': parse_env_int(
+        'MEMBERSHIP_INVOICE_EXCEPTION_EXPIRY_SECONDS', 172800
+    ),
     'PAYMENT_EXCHANGE_RATE_CACHE_FILE': os.getenv(
         'PAYMENT_EXCHANGE_RATE_CACHE_FILE',
         'data/payment_exchange_rate.json',
