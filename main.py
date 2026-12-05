@@ -1,6 +1,7 @@
 import asyncio
 import os
 import logging
+from datetime import datetime, timezone
 from functools import partial
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -70,6 +71,7 @@ from tools.local.meetup_ics import (
     DEFAULT_MEETUP_ICS_USER_AGENT,
 )
 from core.community_timezone import configure_community_timezone
+from core.membership_invoice_policy import membership_invoice_policy_summary
 from services.openai_service import OpenAIService
 
 # Load environment
@@ -349,6 +351,10 @@ CONFIG = {
 }
 
 configure_community_timezone(CONFIG['COMMUNITY_TIMEZONE'])
+logger.info(
+    "%s",
+    membership_invoice_policy_summary(CONFIG, datetime.now(timezone.utc)),
+)
 
 # --- STATE INITIALIZATION & MIGRATION ---
 raw_notified = load_json(CONFIG['PROMOTED_FILE'], {})

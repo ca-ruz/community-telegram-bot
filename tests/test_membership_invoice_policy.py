@@ -6,6 +6,7 @@ from core.membership_invoice_policy import (
     DECEMBER_EXCEPTION,
     REQUESTS_PAUSED,
     STANDARD_POLICY,
+    membership_invoice_policy_summary,
     select_membership_invoice_policy,
 )
 
@@ -98,3 +99,27 @@ def test_policy_rejects_unknown_community_timezone():
             new_policy_start=NEW_POLICY_START,
             community_timezone="Not/A_Timezone",
         )
+
+
+def test_startup_summary_reports_effective_policy_and_safe_configuration():
+    """Startup diagnostics identify the cutover without exposing credentials."""
+    config = {
+        "COMMUNITY_TIMEZONE": COMMUNITY_TIMEZONE,
+        "MEMBERSHIP_INVOICE_EXCEPTION_CUTOFF": EXCEPTION_CUTOFF,
+        "MEMBERSHIP_INVOICE_NEW_POLICY_START": NEW_POLICY_START,
+        "MEMBERSHIP_INVOICE_EXCEPTION_EXPIRY_SECONDS": 172800,
+    }
+
+    summary = membership_invoice_policy_summary(
+        config,
+        datetime(2026, 12, 5, 6, 0, tzinfo=timezone.utc),
+    )
+
+    assert "policy=paused" in summary
+    assert f"timezone={COMMUNITY_TIMEZONE}" in summary
+    assert f"exception_cutoff={EXCEPTION_CUTOFF}" in summary
+    assert f"new_policy_start={NEW_POLICY_START}" in summary
+    assert "active_expiry_seconds=none" in summary
+    assert "exception_expiry_seconds=172800" in summary
+    assert "standard_expiry_seconds=86400" in summary
+    assert "secret" not in summary.lower()

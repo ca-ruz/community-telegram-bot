@@ -42,6 +42,31 @@ at midnight. The exception invoice lifetime defaults to 48 hours. These values
 are temporary cutover settings and should be updated or removed after the
 December transition.
 
+### December 2026 Cutover Deployment
+
+Before deploying the cutover, confirm `PAYMENT_MONTHLY_EXCHANGE_RATES_FILE`
+contains the December 2026 rate using `/paymentrate list`. Set the three
+`MEMBERSHIP_INVOICE_*` values above in the OPi's private `.env`, using the
+community's local time, then restart the service. On startup, check the journal
+for `Membership invoice policy=...`; it reports the selected policy, timezone,
+boundaries, and active invoice lifetime without logging the NWC URI.
+
+```bash
+sudo systemctl restart community-bot.service
+sudo journalctl -u community-bot.service -n 80 --no-pager \
+  | grep "Membership invoice policy="
+```
+
+Before the cutoff (Saturday, December 5 at 00:00 local), the bot issues new
+invoices using the saved December 1 rate and gives them a 48-hour lifetime. From
+that cutoff until Monday, December 7 at midnight, new invoices are paused;
+existing invoices can still be resent and retain their original amount and
+expiry. At Monday midnight, the standard pricing policy and 24-hour lifetime
+activate automatically. No code rollback or Monday service restart is needed
+for the policy transition.
+After the December cutover, remove or update these temporary settings so they
+do not mislead future operators.
+
 `TELEGRAM_ADMIN_ID` is the primary administrator. That account and
 `PAYMENT_ADMIN_ID` may manage payment records. `MEMBERS_GROUP_ID` is the
 fallback Telegram group for payment reminders when category-based group routing

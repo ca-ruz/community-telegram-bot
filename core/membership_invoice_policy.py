@@ -87,3 +87,28 @@ def membership_invoice_expiry_seconds(config, policy):
     if expiry_seconds <= 0:
         raise ValueError("Membership invoice expiry must be greater than zero.")
     return expiry_seconds
+
+
+def membership_invoice_policy_summary(config, now):
+    """Return a secret-free summary suitable for startup logs and verification."""
+    policy = membership_invoice_policy_for(config, now)
+    timezone_name = config.get("COMMUNITY_TIMEZONE", "America/Mexico_City")
+    cutoff = config.get("MEMBERSHIP_INVOICE_EXCEPTION_CUTOFF", "not configured")
+    policy_start = config.get("MEMBERSHIP_INVOICE_NEW_POLICY_START", "not configured")
+    exception_expiry = membership_invoice_expiry_seconds(
+        config,
+        DECEMBER_EXCEPTION,
+    )
+    standard_expiry = membership_invoice_expiry_seconds(config, STANDARD_POLICY)
+    active_expiry = (
+        "none"
+        if policy == REQUESTS_PAUSED
+        else membership_invoice_expiry_seconds(config, policy)
+    )
+    return (
+        f"Membership invoice policy={policy}; timezone={timezone_name}; "
+        f"exception_cutoff={cutoff}; new_policy_start={policy_start}; "
+        f"active_expiry_seconds={active_expiry}; "
+        f"exception_expiry_seconds={exception_expiry}; "
+        f"standard_expiry_seconds={standard_expiry}"
+    )
