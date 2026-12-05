@@ -36,6 +36,7 @@ from core.community_timezone import DEFAULT_COMMUNITY_TIMEZONE, get_community_ti
 PRIMARY_ADMIN_ROLE = "primary_admin"
 PAYMENT_ADMIN_ROLE = "payment_admin"
 PAYMENT_STATE_VERSION = 2
+MEMBERSHIP_INVOICE_EXPIRY_SECONDS = 24 * 60 * 60
 PAYMENT_INVOICE_STATES = frozenset({
     "pending",
     "settled",
@@ -817,13 +818,9 @@ def _payment_invoice_settings(config):
         return None
 
     connection_uri = str(config.get("PAYMENT_NWC_URI", "")).strip()
-    try:
-        expiry_seconds = int(config.get("PAYMENT_INVOICE_EXPIRY_SECONDS", 0))
-    except (TypeError, ValueError):
+    if not connection_uri:
         return None
-    if not connection_uri or expiry_seconds <= 0:
-        return None
-    return connection_uri, expiry_seconds
+    return connection_uri, MEMBERSHIP_INVOICE_EXPIRY_SECONDS
 
 
 def _member_invoice_pricing(member, membership_plans, config, now=None, period=None):

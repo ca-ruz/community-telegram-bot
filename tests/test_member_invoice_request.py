@@ -216,6 +216,9 @@ def test_member_invoice_request_creates_sends_and_verifies_one_invoice(
     preview = context.user_data["member_invoice_quote"]
     assert preview["pricing_snapshot"]["rate_basis"] == "first_day_snapshot"
     assert "MXN 1100" in selection.callback_query.edit_message_text.await_args.args[0]
+    assert "Vigencia: 24 horas" in (
+        selection.callback_query.edit_message_text.await_args.args[0]
+    )
     assert fake_wallet.created == []
 
     confirmation = _callback_update(f"member_invoice_issue:{period}")
@@ -225,6 +228,7 @@ def test_member_invoice_request_creates_sends_and_verifies_one_invoice(
 
     assert len(fake_wallet.created) == 1
     issued = fake_wallet.created[0]
+    assert issued["expiry_seconds"] == 86_400
     invoice_record = get_active_payment_invoice(
         state["payment_state"], period, "member-001"
     )

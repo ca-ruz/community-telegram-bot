@@ -106,8 +106,8 @@ def test_payment_reminder_creates_invoice_from_member_plan(monkeypatch, tmp_path
     )
 
     assert IntegrationNwcClient.calls == [
-        (515_625_000, "Ada - membresía noviembre de 2026", 259200),
-        (515_625_000, "Ada - membresía octubre de 2026", 259200),
+        (515_625_000, "Ada - membresía noviembre de 2026", 86400),
+        (515_625_000, "Ada - membresía octubre de 2026", 86400),
     ]
     invoice = state["payment_state"]["periods"]["2026-11"]["members"][
         "member-001"

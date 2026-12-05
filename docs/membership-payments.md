@@ -27,7 +27,6 @@ PAYMENT_EXCHANGE_RATE_CACHE_FILE=data/payment_exchange_rate.json
 PAYMENT_MONTHLY_EXCHANGE_RATES_FILE=data/payment_monthly_exchange_rates.json
 PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS=900
 PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS=10
-PAYMENT_INVOICE_EXPIRY_SECONDS=259200
 PAYMENT_TEST_INVOICE_AMOUNT_SATS=100
 PAYMENT_TEST_STATE_FILE=data/payment_test_state.json
 PAYMENT_VERIFICATION_POLL_INTERVAL_SECONDS=300
@@ -405,8 +404,9 @@ does not prove that it was unpaid. The bot checks the wallet before deciding
 whether a late settlement should mark the period paid. A replacement invoice
 is created only after the wallet explicitly confirms the old invoice expired.
 When the wallet is unavailable or its answer is inconclusive, no replacement
-is created for that member and period. The default invoice lifetime is three
-days; set `PAYMENT_INVOICE_EXPIRY_SECONDS` to change it.
+is created for that member and period. Membership invoices expire 24 hours
+after creation. The isolated `/paymenttest` invoice lifetime is configured
+separately with `PAYMENT_INVOICE_EXPIRY_SECONDS`.
 
 The exchange-rate cache is refreshed after `PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS`
 (15 minutes by default). If the provider is unavailable and the cached rate is

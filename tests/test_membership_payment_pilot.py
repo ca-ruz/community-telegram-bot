@@ -177,7 +177,7 @@ def test_pilot_sends_only_one_priced_invoice_and_no_group_or_admin_message(
     issued = fake_wallet.created[0]
     assert issued["invoice"].amount_msat == 68_750_000
     assert issued["description"] == "Ada - membresía noviembre de 2026"
-    assert issued["expiry_seconds"] == 259_200
+    assert issued["expiry_seconds"] == 86_400
     assert issued["invoice"].invoice in bot.send_photo.await_args.kwargs["caption"]
     record = _member_record(state)
     pricing_snapshot = record["payment_invoices"][issued["invoice"].payment_hash][

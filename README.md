@@ -96,7 +96,7 @@ The membership payment workflow uses these additional variables:
 *   `PAYMENT_EXCHANGE_RATE_CACHE_FILE`: Runtime cache file for the fetched rate (default `data/payment_exchange_rate.json`).
 *   `PAYMENT_EXCHANGE_RATE_MAX_AGE_SECONDS`: Maximum cache age before invoice creation fails closed (default `900`).
 *   `PAYMENT_EXCHANGE_RATE_TIMEOUT_SECONDS`: HTTP timeout for exchange-rate requests (default `10`).
-*   `PAYMENT_INVOICE_EXPIRY_SECONDS`: Lifetime of generated invoices (default `259200`, three days).
+*   `PAYMENT_INVOICE_EXPIRY_SECONDS`: Lifetime of isolated `/paymenttest` invoices (default `259200`, three days). Membership invoices expire after 24 hours.
 *   `PAYMENT_TEST_INVOICE_AMOUNT_SATS`: Low-value primary-administrator test amount, capped at `100` sats.
 *   `PAYMENT_TEST_STATE_FILE`: Separate runtime file for test invoices (default `data/payment_test_state.json`).
 *   `PAYMENT_REMINDER_HOUR`: Local reminder hour in `COMMUNITY_TIMEZONE` (default `9`).
