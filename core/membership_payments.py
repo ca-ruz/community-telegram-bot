@@ -46,6 +46,9 @@ PRIMARY_ADMIN_ROLE = "primary_admin"
 PAYMENT_ADMIN_ROLE = "payment_admin"
 PAYMENT_STATE_VERSION = 2
 MEMBERSHIP_INVOICE_EXPIRY_SECONDS = STANDARD_INVOICE_EXPIRY_SECONDS
+DECEMBER_PROMO_PERIOD = "2026-12"
+DECEMBER_RATE_CHOICE_FIRST_DAY = "december_1"
+DECEMBER_RATE_CHOICE_CURRENT = "current"
 PAYMENT_INVOICE_STATES = frozenset({
     "pending",
     "settled",
@@ -833,8 +836,15 @@ def _payment_invoice_settings(config):
     return connection_uri, MEMBERSHIP_INVOICE_EXPIRY_SECONDS
 
 
-def _member_invoice_pricing(member, membership_plans, config, now=None, period=None):
-    """Calculate invoice pricing using the higher current or first-day sat amount."""
+def _member_invoice_pricing(
+    member,
+    membership_plans,
+    config,
+    now=None,
+    period=None,
+    rate_choice=None,
+):
+    """Calculate invoice pricing, optionally honoring the temporary December choice."""
     pricing_time = now or datetime.now(timezone.utc)
     policy = membership_invoice_policy_for(config, pricing_time)
     if policy == REQUESTS_PAUSED:
@@ -860,6 +870,17 @@ def _member_invoice_pricing(member, membership_plans, config, now=None, period=N
         except ExchangeRateError:
             rate_snapshot = None
 
+    if rate_choice is not None:
+        if policy != DECEMBER_EXCEPTION or period != DECEMBER_PROMO_PERIOD:
+            raise ValueError(
+                "Rate choices are only available for December 2026 during the promotion."
+            )
+        if rate_choice not in {
+            DECEMBER_RATE_CHOICE_FIRST_DAY,
+            DECEMBER_RATE_CHOICE_CURRENT,
+        }:
+            raise ValueError("A valid December promotion rate choice is required.")
+
     if policy == DECEMBER_EXCEPTION and rate_snapshot is None:
         raise ExchangeRateError(
             "The December exception requires a saved first-day exchange rate."
@@ -867,7 +888,11 @@ def _member_invoice_pricing(member, membership_plans, config, now=None, period=N
 
     current_rate = None
     current_amount_msat = None
-    if policy != DECEMBER_EXCEPTION:
+    use_current_rate_for_exception = (
+        policy == DECEMBER_EXCEPTION
+        and rate_choice == DECEMBER_RATE_CHOICE_CURRENT
+    )
+    if policy != DECEMBER_EXCEPTION or use_current_rate_for_exception:
         rate_provider = MxnBtcRateProvider(
             config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
             config.get(
@@ -891,8 +916,13 @@ def _member_invoice_pricing(member, membership_plans, config, now=None, period=N
         first_day_rate = rate_snapshot["mxn_per_btc"]
         first_day_amount_msat = mxn_to_msat(amount_mxn, first_day_rate)
         if policy == DECEMBER_EXCEPTION:
-            rate = first_day_rate
-            amount_msat = first_day_amount_msat
+            if use_current_rate_for_exception:
+                rate = current_rate
+                rate_basis = "current_rate_choice"
+                amount_msat = current_amount_msat
+            else:
+                rate = first_day_rate
+                amount_msat = first_day_amount_msat
         elif first_day_amount_msat >= current_amount_msat:
             rate = first_day_rate
             rate_basis = "first_day_snapshot"
@@ -929,6 +959,10 @@ def _member_invoice_pricing(member, membership_plans, config, now=None, period=N
             "rate_basis": "live_quote_at_creation",
             "rate_period": period,
         })
+    if policy == DECEMBER_EXCEPTION and period == DECEMBER_PROMO_PERIOD:
+        pricing_snapshot["rate_choice"] = (
+            rate_choice or DECEMBER_RATE_CHOICE_FIRST_DAY
+        )
     return amount_msat, pricing_snapshot
 
 
@@ -980,6 +1014,7 @@ async def get_or_create_payment_invoice(
     member=None,
     membership_plans=None,
     expected_pricing_snapshot=None,
+    rate_choice=None,
 ):
     """Return a reusable invoice, creating and persisting one when necessary."""
     settings = _payment_invoice_settings(config)
@@ -1013,6 +1048,7 @@ async def get_or_create_payment_invoice(
             config,
             now=now,
             period=period,
+            rate_choice=rate_choice,
         )
         if (
             expected_pricing_snapshot is not None
@@ -1069,6 +1105,7 @@ def quote_member_payment_invoice(
     config,
     now=None,
     period=None,
+    rate_choice=None,
 ):
     """Return the exact amount and pricing snapshot used for an invoice quote."""
     return _member_invoice_pricing(
@@ -1077,6 +1114,7 @@ def quote_member_payment_invoice(
         config,
         now=now,
         period=period,
+        rate_choice=rate_choice,
     )
 
 

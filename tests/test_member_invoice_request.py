@@ -803,6 +803,97 @@ def test_december_exception_quote_uses_saved_rate_and_48_hour_expiry(
     assert "Tipo de cambio actual" not in preview
 
 
+def test_december_promotion_current_rate_choice_records_both_rate_snapshots(
+    monkeypatch, tmp_path
+):
+    """The current-rate choice charges today's rate and preserves Dec 1 context."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    _seed_rate(config, period, rate=1_500_000)
+    monkeypatch.setattr(
+        membership_payments,
+        "MxnBtcRateProvider",
+        FixedRateProvider,
+    )
+    now = datetime(2026, 12, 5, 5, 59, tzinfo=timezone.utc)
+
+    amount_msat, snapshot = quote_member_payment_invoice(
+        build_member("Ada", 101, "coworking"),
+        MEMBERSHIP_PLANS,
+        config,
+        now=now,
+        period=period,
+        rate_choice=membership_payments.DECEMBER_RATE_CHOICE_CURRENT,
+    )
+
+    assert amount_msat == 64_705_883
+    assert snapshot["rate_choice"] == "current"
+    assert snapshot["rate_basis"] == "current_rate_choice"
+    assert snapshot["mxn_per_btc"] == "1700000"
+    assert snapshot["current_rate_mxn_per_btc"] == "1700000"
+    assert snapshot["charged_amount_msat"] == amount_msat
+    assert snapshot["first_day_rate_mxn_per_btc"] == "1500000"
+    assert snapshot["first_day_amount_msat"] == 73_333_334
+    assert snapshot["invoice_expiry_seconds"] == 172800
+
+
+def test_december_promotion_first_day_choice_records_selected_basis(tmp_path):
+    """The explicit Dec 1 choice uses the stored snapshot without a live quote."""
+    period = "2026-12"
+    config = _set_cutover_config(_config(tmp_path))
+    _seed_rate(config, period, rate=1_500_000)
+    now = datetime(2026, 12, 5, 5, 59, tzinfo=timezone.utc)
+
+    amount_msat, snapshot = quote_member_payment_invoice(
+        build_member("Ada", 101, "coworking"),
+        MEMBERSHIP_PLANS,
+        config,
+        now=now,
+        period=period,
+        rate_choice=membership_payments.DECEMBER_RATE_CHOICE_FIRST_DAY,
+    )
+
+    assert amount_msat == 73_333_334
+    assert snapshot["rate_choice"] == "december_1"
+    assert snapshot["rate_basis"] == "first_day_exception"
+    assert snapshot["mxn_per_btc"] == "1500000"
+    assert snapshot["invoice_expiry_seconds"] == 172800
+
+
+@pytest.mark.parametrize(
+    ("period", "rate_choice", "error_message"),
+    [
+        (
+            "2027-01",
+            "current",
+            "Rate choices are only available",
+        ),
+        (
+            "2026-12",
+            "unknown",
+            "A valid December promotion rate choice is required",
+        ),
+    ],
+)
+def test_december_rate_choice_rejects_ineligible_period_or_choice(
+    tmp_path, period, rate_choice, error_message
+):
+    """Temporary rate choices cannot leak to another period or invalid value."""
+    config = _set_cutover_config(_config(tmp_path))
+    _seed_rate(config, "2026-12")
+    now = datetime(2026, 12, 5, 5, 59, tzinfo=timezone.utc)
+
+    with pytest.raises(ValueError, match=error_message):
+        quote_member_payment_invoice(
+            build_member("Ada", 101, "coworking"),
+            MEMBERSHIP_PLANS,
+            config,
+            now=now,
+            period=period,
+            rate_choice=rate_choice,
+        )
+
+
 def test_weekend_policy_blocks_new_quotes_and_invoice_creation(
     fake_wallet, monkeypatch, tmp_path
 ):
