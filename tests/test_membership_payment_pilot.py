@@ -172,13 +172,16 @@ def test_pilot_sends_only_one_priced_invoice_and_no_group_or_admin_message(
     assert [call.kwargs["chat_id"] for call in bot.send_photo.await_args_list] == [
         101
     ]
-    assert bot.send_message.await_count == 0
+    assert bot.send_message.await_count == 1
     assert len(fake_wallet.created) == 1
     issued = fake_wallet.created[0]
     assert issued["invoice"].amount_msat == 68_750_000
     assert issued["description"] == "Ada - membresía noviembre de 2026"
-    assert issued["expiry_seconds"] == 259_200
-    assert issued["invoice"].invoice in bot.send_photo.await_args.kwargs["caption"]
+    assert issued["expiry_seconds"] == 86_400
+    assert issued["invoice"].invoice not in bot.send_photo.await_args.kwargs[
+        "caption"
+    ]
+    assert bot.send_message.await_args.kwargs["text"] == issued["invoice"].invoice
     record = _member_record(state)
     pricing_snapshot = record["payment_invoices"][issued["invoice"].payment_hash][
         "pricing_snapshot"
@@ -192,6 +195,11 @@ def test_pilot_sends_only_one_priced_invoice_and_no_group_or_admin_message(
         "quantity": 1,
         "amount_mxn": "1100",
         "mxn_per_btc": "1600000",
+        "current_rate_mxn_per_btc": "1600000",
+        "current_amount_msat": 68_750_000,
+        "charged_amount_msat": 68_750_000,
+        "first_day_rate_mxn_per_btc": "1600000",
+        "first_day_amount_msat": 68_750_000,
         "rate_basis": "first_day_snapshot",
         "rate_date": "2026-11-01",
         "rate_source": "test fixture",
@@ -325,9 +333,10 @@ def test_failed_delivery_reuses_persisted_invoice_after_restart(
     assert [call.kwargs["chat_id"] for call in retry_bot.send_photo.await_args_list] == [
         101
     ]
-    assert retry_bot.send_message.await_count == 0
+    assert retry_bot.send_message.await_count == 1
     invoice = fake_wallet.created[0]["invoice"]
-    assert invoice.invoice in retry_bot.send_photo.await_args.kwargs["caption"]
+    assert invoice.invoice not in retry_bot.send_photo.await_args.kwargs["caption"]
+    assert retry_bot.send_message.await_args.kwargs["text"] == invoice.invoice
     assert _member_record(state)["active_invoice_payment_hash"] == invoice.payment_hash
     assert len(_member_record(state)["payment_invoices"]) == 1
     assert "2026-11:daily:2026-11-06:member-001" in state["payment_state"][
@@ -418,7 +427,7 @@ def test_full_delivery_requires_clearing_the_pilot_allowlist(
     config["PAYMENT_DELIVERY_MODE"] = "full"
     _run_reminders(bot, config, state)
     assert bot.send_photo.await_count == 1
-    assert bot.send_message.await_count == 0
+    assert bot.send_message.await_count == 1
 
     config["PAYMENT_PILOT_MEMBER_IDS"] = ""
     _run_reminders(bot, config, state)
@@ -426,8 +435,8 @@ def test_full_delivery_requires_clearing_the_pilot_allowlist(
     assert [call.kwargs["chat_id"] for call in bot.send_photo.await_args_list] == [
         101, 202
     ]
-    assert [call.kwargs["chat_id"] for call in bot.send_message.await_args_list] == [
-        -100123
-    ]
+    assert sorted(
+        call.kwargs["chat_id"] for call in bot.send_message.await_args_list
+    ) == [-100123, 101, 202]
     assert len(fake_wallet.created) == 2
     assert "payment_invoices" in _member_record(state, "member-002")

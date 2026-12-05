@@ -106,8 +106,8 @@ def test_payment_reminder_creates_invoice_from_member_plan(monkeypatch, tmp_path
     )
 
     assert IntegrationNwcClient.calls == [
-        (515_625_000, "Ada - membresía noviembre de 2026", 259200),
-        (515_625_000, "Ada - membresía octubre de 2026", 259200),
+        (515_625_000, "Ada - membresía noviembre de 2026", 86400),
+        (515_625_000, "Ada - membresía octubre de 2026", 86400),
     ]
     invoice = state["payment_state"]["periods"]["2026-11"]["members"][
         "member-001"
@@ -121,6 +121,11 @@ def test_payment_reminder_creates_invoice_from_member_plan(monkeypatch, tmp_path
         "quantity": 1.5,
         "amount_mxn": "8250.0",
         "mxn_per_btc": "1600000",
+        "current_rate_mxn_per_btc": "1600000",
+        "current_amount_msat": 515_625_000,
+        "charged_amount_msat": 515_625_000,
+        "first_day_rate_mxn_per_btc": "1600000",
+        "first_day_amount_msat": 515_625_000,
         "rate_basis": "first_day_snapshot",
         "rate_date": "2026-11-01",
         "rate_source": "test fixture",

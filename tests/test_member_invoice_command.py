@@ -226,8 +226,11 @@ def test_command_previews_exact_price_then_delivers_only_to_selected_member(
     assert fake_wallet.created[0]["description"].startswith("Ada - ")
     context.bot.send_photo.assert_awaited_once()
     assert context.bot.send_photo.await_args.kwargs["chat_id"] == 101
-    context.bot.send_message.assert_not_awaited()
-    assert "lnbc-member-1" in context.bot.send_photo.await_args.kwargs["caption"]
+    assert context.bot.send_message.await_args.kwargs == {
+        "chat_id": 101,
+        "text": fake_wallet.created[0]["invoice"].invoice,
+    }
+    assert "lnbc-member-1" not in context.bot.send_photo.await_args.kwargs["caption"]
     assert "payment_invoices" not in _member_record(state, "member-002")
 
     persisted = load_multi_period_payment_state(config["PAYMENT_STATE_FILE"])
