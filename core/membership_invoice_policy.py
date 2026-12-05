@@ -7,6 +7,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 DECEMBER_EXCEPTION = "december_exception"
 REQUESTS_PAUSED = "paused"
 STANDARD_POLICY = "standard"
+STANDARD_INVOICE_EXPIRY_SECONDS = 24 * 60 * 60
+
+
+class MembershipInvoiceRequestsPaused(ValueError):
+    """Raised when a new membership invoice is requested during a pause."""
 
 
 def _configured_datetime(value, timezone):
@@ -48,3 +53,37 @@ def select_membership_invoice_policy(
     if local_now < policy_start:
         return REQUESTS_PAUSED
     return STANDARD_POLICY
+
+
+def membership_invoice_policy_for(config, now):
+    """Select policy from application config, defaulting legacy callers to standard."""
+    cutoff = config.get("MEMBERSHIP_INVOICE_EXCEPTION_CUTOFF")
+    policy_start = config.get("MEMBERSHIP_INVOICE_NEW_POLICY_START")
+    if cutoff is None and policy_start is None:
+        return STANDARD_POLICY
+    if cutoff is None or policy_start is None:
+        raise ValueError("Both membership invoice policy boundaries are required.")
+
+    timezone_name = config.get("COMMUNITY_TIMEZONE", "America/Mexico_City")
+    return select_membership_invoice_policy(
+        now,
+        exception_cutoff=cutoff,
+        new_policy_start=policy_start,
+        community_timezone=timezone_name,
+    )
+
+
+def membership_invoice_expiry_seconds(config, policy):
+    """Return the invoice lifetime selected by the effective pricing policy."""
+    if policy == DECEMBER_EXCEPTION:
+        raw_expiry = config.get("MEMBERSHIP_INVOICE_EXCEPTION_EXPIRY_SECONDS", 172800)
+        try:
+            expiry_seconds = int(raw_expiry)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Exception invoice expiry must be an integer.") from exc
+    else:
+        expiry_seconds = STANDARD_INVOICE_EXPIRY_SECONDS
+
+    if expiry_seconds <= 0:
+        raise ValueError("Membership invoice expiry must be greater than zero.")
+    return expiry_seconds

@@ -167,6 +167,8 @@ def test_invoice_creation_is_reused_for_the_same_member_period(monkeypatch, tmp_
         "first_day_rate_mxn_per_btc": "1600000",
         "first_day_amount_msat": 68_750_000,
         "rate_basis": "first_day_snapshot",
+        "invoice_policy": "standard",
+        "invoice_expiry_seconds": 86400,
         "rate_date": "2026-11-01",
         "rate_source": "test fixture",
     }
