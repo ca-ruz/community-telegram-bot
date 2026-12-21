@@ -52,22 +52,22 @@ def push_roster(url, token, members, timeout_seconds=15):
     Only https URLs are accepted (plus http to localhost for tests), so the
     token and the roster never travel unencrypted.
     """
-    parts = urlsplit(url)
-    local = parts.hostname in ("127.0.0.1", "localhost", "::1")
-    if parts.scheme != "https" and not (parts.scheme == "http" and local):
-        logger.error("Roster export skipped: ROSTER_EXPORT_URL must use https.")
-        return False
-    payload = build_roster_export(members)
-    request = Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="PUT",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-    )
     try:
+        parts = urlsplit(url)
+        local = parts.hostname in ("127.0.0.1", "localhost", "::1")
+        if parts.scheme != "https" and not (parts.scheme == "http" and local):
+            logger.error("Roster export skipped: ROSTER_EXPORT_URL must use https.")
+            return False
+        payload = build_roster_export(members)
+        request = Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+        )
         with urlopen(request, timeout=timeout_seconds) as response:
             accepted = 200 <= response.status < 300
     except Exception as error:  # network errors must never stop the bot

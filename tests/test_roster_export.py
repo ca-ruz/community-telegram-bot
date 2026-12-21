@@ -62,6 +62,11 @@ def test_plain_http_to_a_remote_host_is_refused():
     assert push_roster("http://members.example.org/roster", "token", MEMBERS) is False
 
 
+def test_malformed_url_is_rejected_without_raising():
+    """Invalid URL configuration must not escape the scheduled export job."""
+    assert push_roster("https://[invalid/roster", "token", MEMBERS) is False
+
+
 @pytest.fixture
 def receiver():
     """A local stand-in for the website that records what it receives."""
