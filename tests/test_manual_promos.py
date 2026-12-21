@@ -91,7 +91,8 @@ def test_manual_promo_staging_and_confirmation(tmp_path):
         message=command_message,
     )
 
-    asyncio.run(manual_promo(command_update, context, admin_id=42))
+    with patch.object(admin_handlers, "datetime", FrozenDateTime):
+        asyncio.run(manual_promo(command_update, context, admin_id=42))
 
     photo_message = SimpleNamespace(
         photo=[SimpleNamespace(file_id="photo-id")],
