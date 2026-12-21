@@ -53,6 +53,11 @@ from core.payment_test_state import (
     parse_payment_test_amount_sats,
 )
 from core.membership_exchange import capture_monthly_mxn_btc_rate
+from core.roster_export import (
+    parse_roster_export_interval,
+    push_roster,
+    roster_export_enabled,
+)
 from core.membership_payments import (
     check_payment_invoice_status,
     check_payment_test_invoice_status,
@@ -270,6 +275,11 @@ CONFIG = {
     'COFFEE_DEFAULT_START_TIME': os.getenv("COFFEE_DEFAULT_START_TIME", "11:00"),
     'COFFEE_DEFAULT_VENUE': os.getenv("COFFEE_DEFAULT_VENUE", ""),
     'MEMBERS_FILE': os.getenv("MEMBERS_FILE", "data/members.json"),
+    'ROSTER_EXPORT_URL': os.getenv("ROSTER_EXPORT_URL", "").strip(),
+    'ROSTER_EXPORT_TOKEN': os.getenv("ROSTER_EXPORT_TOKEN", "").strip(),
+    'ROSTER_EXPORT_INTERVAL_SECONDS': parse_roster_export_interval(
+        os.getenv("ROSTER_EXPORT_INTERVAL_SECONDS", "")
+    ),
     'MEMBERSHIP_PLANS_FILE': os.getenv(
         "MEMBERSHIP_PLANS_FILE", "data/membership_plans.json"
     ),
@@ -547,8 +557,22 @@ def main():
     async def coworking_job(context):
         await check_coworking_notifications(context, config=CONFIG, state=STATE)
 
+    async def roster_export_job(context):
+        await asyncio.to_thread(
+            push_roster,
+            CONFIG['ROSTER_EXPORT_URL'],
+            CONFIG['ROSTER_EXPORT_TOKEN'],
+            STATE['members'],
+        )
+
     job_queue = app.job_queue
     interval_seconds = CONFIG['CHECK_INTERVAL_MINUTES'] * 60
+    if roster_export_enabled(CONFIG):
+        job_queue.run_repeating(
+            roster_export_job,
+            interval=CONFIG['ROSTER_EXPORT_INTERVAL_SECONDS'],
+            first=70,
+        )
     job_queue.run_repeating(
         monthly_rate_snapshot_job,
         interval=3600,
