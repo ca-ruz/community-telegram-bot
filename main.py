@@ -40,6 +40,7 @@ from core.coffee_hosts import (
     parse_reminder_rules,
 )
 from core.manual_promos import check_manual_promo_reminders, load_manual_promos
+from core.liderazgo_reminders import check_liderazgo_call_reminders
 from core.monthly_calendar import load_monthly_calendar
 from core.coworking import check_coworking_notifications, load_coworking_state
 from core.event_registrations import load_event_registrations
@@ -472,6 +473,9 @@ STATE = {
     'groups': broadcast_groups,
     'group_notification_categories': group_notification_categories,
     'sent_reminders': load_json(CONFIG['REMINDERS_FILE'], {}),
+    'liderazgo_reminders': load_json(
+        CONFIG['LIDERAZGO_REMINDER_STATE_FILE'], {}
+    ),
     'notified_promos': raw_notified,
     'pending_promos': load_json(CONFIG['PENDING_PROMOS_FILE'], {}),
     'manual_promos': load_manual_promos(CONFIG['MANUAL_PROMOS_FILE']),
@@ -622,6 +626,13 @@ def main():
     async def coworking_job(context):
         await check_coworking_notifications(context, config=CONFIG, state=STATE)
 
+    async def liderazgo_reminder_job(context):
+        await check_liderazgo_call_reminders(
+            context,
+            config=CONFIG,
+            state=STATE,
+        )
+
     async def roster_export_job(context):
         await asyncio.to_thread(
             push_roster,
@@ -663,6 +674,12 @@ def main():
         )
     if CONFIG.get('ENABLE_COWORKING_NOTIFICATIONS', True):
         job_queue.run_repeating(coworking_job, interval=interval_seconds, first=50)
+    if CONFIG.get('ENABLE_LIDERAZGO_REMINDERS', False):
+        job_queue.run_repeating(
+            liderazgo_reminder_job,
+            interval=interval_seconds,
+            first=55,
+        )
 
     # User Handlers
     app.add_handler(CommandHandler("start", partial(
@@ -1035,12 +1052,13 @@ def main():
     logger.info("------------------------------------------")
     logger.info("Bot started successfully. Press Ctrl+C to stop.")
     logger.info(
-        "Scheduled services: calendar=%s, coffee=%s, manual_promos=%s, payments=%s, coworking=%s; interval=%s minutes.",
+        "Scheduled services: calendar=%s, coffee=%s, manual_promos=%s, payments=%s, coworking=%s, liderazgo=%s; interval=%s minutes.",
         CONFIG.get('ENABLE_CALENDAR_POLLING', True),
         CONFIG.get('ENABLE_COFFEE_HOST_REMINDERS', True),
         CONFIG.get('ENABLE_MANUAL_PROMO_REMINDERS', True),
         CONFIG.get('ENABLE_PAYMENT_REMINDERS', True),
         CONFIG.get('ENABLE_COWORKING_NOTIFICATIONS', True),
+        CONFIG.get('ENABLE_LIDERAZGO_REMINDERS', False),
         CONFIG['CHECK_INTERVAL_MINUTES'],
     )
     if CONFIG.get('ENABLE_PAYMENT_REMINDERS', True) and not CONFIG.get('MEMBERS_GROUP_ID'):
