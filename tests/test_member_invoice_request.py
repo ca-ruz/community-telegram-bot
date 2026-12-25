@@ -750,6 +750,41 @@ def _freeze_admin_time(monkeypatch, instant):
     monkeypatch.setattr(admin, "datetime", FrozenDateTime)
 
 
+def test_january_advance_quote_during_december_exception_uses_live_rate(
+    monkeypatch, tmp_path
+):
+    """December timing keeps its expiry but cannot require a January rate."""
+    config = _set_cutover_config(_config(tmp_path))
+    monkeypatch.setattr(
+        membership_payments,
+        "MxnBtcRateProvider",
+        FixedRateProvider,
+    )
+    now = datetime(2026, 12, 5, 5, 59, tzinfo=timezone.utc)
+
+    amount_msat, snapshot = quote_member_payment_invoice(
+        build_member("Ada", 101, "coworking"),
+        MEMBERSHIP_PLANS,
+        config,
+        now=now,
+        period="2027-01",
+    )
+
+    assert amount_msat == 64_705_883
+    assert snapshot["invoice_policy"] == "december_exception"
+    assert snapshot["invoice_expiry_seconds"] == 172800
+    assert snapshot["rate_basis"] == "live_quote_at_creation"
+    assert snapshot["current_rate_mxn_per_btc"] == "1700000"
+    assert snapshot["charged_amount_msat"] == amount_msat
+    assert "rate_choice" not in snapshot
+
+    pricing_lines = membership_payments.format_membership_invoice_pricing(
+        snapshot, amount_msat
+    )
+    assert any("Tipo de cambio actual:" in line for line in pricing_lines)
+    assert not any("Tipo de cambio especial" in line for line in pricing_lines)
+
+
 def test_december_exception_quote_uses_saved_rate_and_48_hour_expiry(
     fake_wallet, monkeypatch, tmp_path
 ):
