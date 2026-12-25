@@ -82,6 +82,27 @@ lookahead and uses that same window when reconciling previously imported events.
 Importing an event early does not send its reminder early; existing reminder
 timing rules still determine when notifications are due.
 
+### Liderazgo Call Reminders
+
+Liderazgo calls are read from Google Calendar; the calendar recurrence is the
+source of truth. Enable reminders with `ENABLE_LIDERAZGO_REMINDERS=true`, set
+`LIDERAZGO_GROUP_ID`, and optionally set `LIDERAZGO_CALENDAR_ID` to a dedicated
+calendar ID. If it is blank, the bot uses `GOOGLE_CALENDAR_ID`. Only timed events
+whose titles contain `LIDERAZGO_CALL_TITLE_MARKER` are selected.
+
+The default schedule is 7, 3, and 1 day before the call, plus a same-day reminder
+at 9 a.m. in `COMMUNITY_TIMEZONE`. Set `LIDERAZGO_SAME_DAY_MODE=hours_before`
+to send the same-day reminder the configured number of hours before the call.
+Reminder delivery state is stored in
+`LIDERAZGO_REMINDER_STATE_FILE` so successful sends are not repeated after a
+restart.
+
+The bot sends group reminders to `LIDERAZGO_GROUP_ID` and direct reminders only
+to known bot users that Telegram confirms are current members of that group.
+Add the bot as an administrator in the Liderazgo group so `getChatMember` can
+reliably verify other users' membership. The bot fails closed for a DM when
+membership cannot be verified; a failed DM does not stop other deliveries.
+
 ### Membership Payment Configuration
 
 The membership payment workflow uses these additional variables:
