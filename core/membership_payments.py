@@ -855,6 +855,7 @@ def _member_invoice_pricing(
     expiry_seconds = membership_invoice_expiry_seconds(config, policy)
     amount_mxn = membership_price_mxn(member, membership_plans)
     rate_snapshot = None
+    normalized_period = None
     if period is not None:
         normalized_period = _normalize_period_key(period)
         if normalized_period != period:
@@ -869,9 +870,13 @@ def _member_invoice_pricing(
             )
         except ExchangeRateError:
             rate_snapshot = None
+    december_exception = (
+        policy == DECEMBER_EXCEPTION
+        and normalized_period == DECEMBER_PROMO_PERIOD
+    )
 
     if rate_choice is not None:
-        if policy != DECEMBER_EXCEPTION or period != DECEMBER_PROMO_PERIOD:
+        if not december_exception:
             raise ValueError(
                 "Rate choices are only available for December 2026 during the promotion."
             )
@@ -881,7 +886,7 @@ def _member_invoice_pricing(
         }:
             raise ValueError("A valid December promotion rate choice is required.")
 
-    if policy == DECEMBER_EXCEPTION and rate_snapshot is None:
+    if december_exception and rate_snapshot is None:
         raise ExchangeRateError(
             "The December exception requires a saved first-day exchange rate."
         )
@@ -889,10 +894,10 @@ def _member_invoice_pricing(
     current_rate = None
     current_amount_msat = None
     use_current_rate_for_exception = (
-        policy == DECEMBER_EXCEPTION
+        december_exception
         and rate_choice == DECEMBER_RATE_CHOICE_CURRENT
     )
-    if policy != DECEMBER_EXCEPTION or use_current_rate_for_exception:
+    if not december_exception or use_current_rate_for_exception:
         rate_provider = MxnBtcRateProvider(
             config.get("PAYMENT_EXCHANGE_RATE_URL", ""),
             config.get(
@@ -909,13 +914,13 @@ def _member_invoice_pricing(
     rate = current_rate
     rate_basis = (
         "first_day_exception"
-        if policy == DECEMBER_EXCEPTION
+        if december_exception
         else "live_quote_at_creation"
     )
     if rate_snapshot:
         first_day_rate = rate_snapshot["mxn_per_btc"]
         first_day_amount_msat = mxn_to_msat(amount_mxn, first_day_rate)
-        if policy == DECEMBER_EXCEPTION:
+        if december_exception:
             if use_current_rate_for_exception:
                 rate = current_rate
                 rate_basis = "current_rate_choice"
@@ -929,7 +934,7 @@ def _member_invoice_pricing(
             amount_msat = max(current_amount_msat, first_day_amount_msat)
         else:
             amount_msat = max(current_amount_msat, first_day_amount_msat)
-    elif policy != DECEMBER_EXCEPTION:
+    elif not december_exception:
         amount_msat = current_amount_msat
 
     pricing_snapshot = {
@@ -959,7 +964,7 @@ def _member_invoice_pricing(
             "rate_basis": "live_quote_at_creation",
             "rate_period": period,
         })
-    if policy == DECEMBER_EXCEPTION and period == DECEMBER_PROMO_PERIOD:
+    if december_exception:
         pricing_snapshot["rate_choice"] = (
             rate_choice or DECEMBER_RATE_CHOICE_FIRST_DAY
         )
@@ -1951,7 +1956,8 @@ def format_membership_invoice_pricing(pricing_snapshot, amount_msat):
     )
     lines = []
     if (
-        snapshot.get("invoice_policy") == DECEMBER_EXCEPTION
+        snapshot.get("rate_basis")
+        in {"first_day_exception", "current_rate_choice"}
         and first_day_amount is not None
     ):
         rate_date = str(snapshot.get("rate_date", "el día 1"))

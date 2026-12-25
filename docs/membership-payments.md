@@ -253,7 +253,12 @@ selected basis, exact sats amount, and 48-hour expiry are shown before
 confirmation. A current-rate quote is checked again when confirmed; if the
 rate changed, the bot displays the updated quote and requires confirmation
 again. This choice is not offered for January advance invoices or any other
-billing period. Existing invoices are always resent unchanged.
+billing period. A January invoice requested before January 1 uses the live quote
+when the January first-day snapshot does not yet exist; the December promotion
+rate is never applied to it. The active time-based invoice policy still
+controls whether new requests are allowed and the invoice lifetime. Once the
+January snapshot exists, the established first-day/current-rate comparison
+applies. Existing invoices are always resent unchanged.
 
 Member invoice delivery includes a QR/details message showing both rate
 calculations, the amount due, their difference, and a public CoinGecko BTC/MXN
