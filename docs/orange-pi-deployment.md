@@ -80,6 +80,23 @@ sudo install -o botuser -g botuser -m 600 /path/to/google_calendar.json \
 
 Do not paste credential contents into chat, tickets, logs, or documentation.
 
+### Liderazgo Call Reminders
+
+To enable Liderazgo reminders, share the selected Google Calendar with the
+service-account address as a reader. Set `ENABLE_LIDERAZGO_REMINDERS=true`,
+configure `LIDERAZGO_GROUP_ID`, and set `LIDERAZGO_CALENDAR_ID` only when the
+calls use a calendar different from `GOOGLE_CALENDAR_ID`. Configure the event
+title marker, reminder offsets, and same-day mode in `.env`; see `.env.example`
+for defaults. The calendar's recurrence is authoritative.
+
+Add the bot as an administrator in the Liderazgo group. The bot checks current
+membership for known bot users before sending DMs; Telegram only guarantees
+`getChatMember` for other users when the bot is an administrator
+([Telegram Bot API](https://core.telegram.org/bots/api#getchatmember)). If
+membership cannot be verified, the bot skips that DM while continuing other
+deliveries. The reminder state file is persistent runtime data and must be
+backed up with the other files under `data/`.
+
 ## Optional Tailscale Access
 
 Tailscale can provide private administrative access without exposing SSH or

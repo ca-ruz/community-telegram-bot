@@ -23,6 +23,37 @@ def test_parse_env_timezone_falls_back_for_invalid_name(monkeypatch):
     )
 
 
+def test_parse_env_positive_int_list_deduplicates_valid_values(monkeypatch):
+    """Positive list parsing preserves order and removes duplicate offsets."""
+    monkeypatch.setenv("LIDERAZGO_REMINDER_DAYS", "7, 3, 7, 1")
+
+    assert main.parse_env_positive_int_list(
+        "LIDERAZGO_REMINDER_DAYS", (7, 3, 1)
+    ) == (7, 3, 1)
+
+
+def test_parse_env_positive_int_list_uses_defaults_for_invalid_values(monkeypatch):
+    """Malformed reminder offsets fall back to safe defaults."""
+    monkeypatch.setenv("LIDERAZGO_REMINDER_DAYS", "7,0,invalid")
+
+    assert main.parse_env_positive_int_list(
+        "LIDERAZGO_REMINDER_DAYS", (7, 3, 1)
+    ) == (7, 3, 1)
+
+
+def test_parse_liderazgo_timing_config_uses_safe_fallbacks(monkeypatch):
+    """Same-day mode and hour values fall back when outside supported values."""
+    monkeypatch.setenv("LIDERAZGO_SAME_DAY_MODE", "unknown")
+    monkeypatch.setenv("LIDERAZGO_SAME_DAY_HOUR", "24")
+
+    assert main.parse_env_choice(
+        "LIDERAZGO_SAME_DAY_MODE",
+        "morning",
+        {"morning", "hours_before"},
+    ) == "morning"
+    assert main.parse_env_hour("LIDERAZGO_SAME_DAY_HOUR", 9) == 9
+
+
 class FakeJobQueue:
     """Record recurring jobs registered by the application bootstrap."""
 
@@ -121,6 +152,40 @@ def test_main_registers_only_enabled_notification_jobs():
     assert application.job_queue.jobs == [
         {"name": "monthly_rate_snapshot_job", "interval": 3600, "first": 5},
         {"name": "coffee_host_job", "interval": 900, "first": 20},
+    ]
+
+
+def test_main_registers_liderazgo_job_only_when_enabled():
+    """Liderazgo reminder polling is registered only after explicit enablement."""
+    application = FakeApplication()
+    builder = FakeApplicationBuilder(application)
+    config = {
+        "BOT_TOKEN": "test-token",
+        "CHECK_INTERVAL_MINUTES": 30,
+        "ENABLE_CALENDAR_POLLING": False,
+        "ENABLE_COFFEE_HOST_REMINDERS": False,
+        "ENABLE_MANUAL_PROMO_REMINDERS": False,
+        "ENABLE_PAYMENT_REMINDERS": False,
+        "PAYMENT_VERIFICATION_ENABLED": False,
+        "ENABLE_COWORKING_NOTIFICATIONS": False,
+        "ENABLE_LIDERAZGO_REMINDERS": True,
+        "ROSTER_EXPORT_URL": "",
+        "ROSTER_EXPORT_TOKEN": "",
+    }
+
+    with patch.object(main, "ApplicationBuilder", return_value=builder), patch.dict(
+        main.CONFIG,
+        config,
+    ):
+        main.main()
+
+    assert application.job_queue.jobs == [
+        {"name": "monthly_rate_snapshot_job", "interval": 3600, "first": 5},
+        {
+            "name": "liderazgo_reminder_job",
+            "interval": 1800,
+            "first": 55,
+        },
     ]
 
 
