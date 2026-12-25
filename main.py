@@ -140,6 +140,44 @@ def parse_positive_env_int(name, default):
     return default
 
 
+def parse_env_positive_int_list(name, default):
+    """Parse a comma-separated list of unique positive integers."""
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return tuple(default)
+    try:
+        values = tuple(dict.fromkeys(
+            int(item.strip()) for item in raw_value.split(",") if item.strip()
+        ))
+    except ValueError:
+        values = ()
+    if values and all(value > 0 for value in values):
+        return values
+    logger.warning("Invalid positive integer list for %s; using defaults.", name)
+    return tuple(default)
+
+
+def parse_env_choice(name, default, choices):
+    """Parse a case-insensitive environment choice from the allowed values."""
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+    value = raw_value.strip().lower()
+    if value in choices:
+        return value
+    logger.warning("Invalid value for %s; using default %s.", name, default)
+    return default
+
+
+def parse_env_hour(name, default):
+    """Parse an hour of day in the inclusive 0-23 range."""
+    value = parse_env_int(name, default)
+    if 0 <= value <= 23:
+        return value
+    logger.warning("Invalid hour value for %s; using default %s.", name, default)
+    return default
+
+
 def parse_env_string(name, default):
     """Parse a non-empty string environment variable with a safe fallback."""
     raw_value = os.getenv(name)
@@ -227,6 +265,33 @@ CONFIG = {
         DEFAULT_LOOKAHEAD_DAYS,
     ),
     'CALENDAR_ID': os.getenv("GOOGLE_CALENDAR_ID"),
+    'ENABLE_LIDERAZGO_REMINDERS': parse_env_bool(
+        'ENABLE_LIDERAZGO_REMINDERS', False
+    ),
+    'LIDERAZGO_CALENDAR_ID': parse_env_string(
+        'LIDERAZGO_CALENDAR_ID',
+        os.getenv('GOOGLE_CALENDAR_ID', '').strip(),
+    ),
+    'LIDERAZGO_CALL_TITLE_MARKER': parse_env_string(
+        'LIDERAZGO_CALL_TITLE_MARKER', 'Liderazgo'
+    ),
+    'LIDERAZGO_GROUP_ID': parse_env_int('LIDERAZGO_GROUP_ID', 0),
+    'LIDERAZGO_REMINDER_DAYS': parse_env_positive_int_list(
+        'LIDERAZGO_REMINDER_DAYS', (7, 3, 1)
+    ),
+    'LIDERAZGO_SAME_DAY_MODE': parse_env_choice(
+        'LIDERAZGO_SAME_DAY_MODE', 'morning', {'morning', 'hours_before'}
+    ),
+    'LIDERAZGO_SAME_DAY_HOUR': parse_env_hour(
+        'LIDERAZGO_SAME_DAY_HOUR', 9
+    ),
+    'LIDERAZGO_SAME_DAY_LEAD_HOURS': parse_positive_env_int(
+        'LIDERAZGO_SAME_DAY_LEAD_HOURS', 3
+    ),
+    'LIDERAZGO_REMINDER_STATE_FILE': os.getenv(
+        'LIDERAZGO_REMINDER_STATE_FILE',
+        'data/liderazgo_reminders.json',
+    ),
     'SERVICE_ACCOUNT_FILE': "google_calendar.json",
     'SCOPES': ["https://www.googleapis.com/auth/calendar"],
     'CHECK_INTERVAL_MINUTES': 30,
