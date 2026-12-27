@@ -361,6 +361,11 @@ until the wallet explicitly confirms expiry. Notices already delivered cannot
 be recalled. Review each affected member-period individually; the command does
 not infer that other settled records are false.
 
+The private confirmation identifies the member by display name and member ID
+(or `Sin nombre` when no name is configured), shows the billing period and the
+membership/invoice state transitions, and reports how many pending notices were
+suppressed. It does not include invoice text, payment hashes, or preimages.
+
 An unresolved response continues to leave the invoice unpaid. Only a later
 explicit `state=settled` response with the matching hash and valid preimage can
 mark it paid and create new settlement notices. Do not delete invoice history,

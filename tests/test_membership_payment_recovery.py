@@ -296,10 +296,23 @@ def test_payment_recovery_requires_authorization_and_explicit_confirmation():
         ]["status"] == "paid"
 
 
-def test_payment_recovery_command_persists_private_confirmed_recovery(tmp_path):
-    """An authorized private command persists the targeted recovery safely."""
+@pytest.mark.parametrize(
+    ("member_name", "expected_display_name"),
+    [("Ada", "Ada"), (None, "Sin nombre")],
+)
+def test_payment_recovery_command_persists_private_confirmed_recovery(
+    tmp_path,
+    member_name,
+    expected_display_name,
+):
+    """The private confirmation identifies the member and recovery transition."""
     payment_state = _settled_payment_state()
-    state = {"payment_state": payment_state}
+    member = build_member("Ada", 101, "coworking")
+    member["name"] = member_name
+    state = {
+        "payment_state": payment_state,
+        "members": {"member-001": member},
+    }
     message = SimpleNamespace(reply_text=AsyncMock())
     update = SimpleNamespace(
         effective_user=SimpleNamespace(id=20),
@@ -328,7 +341,15 @@ def test_payment_recovery_command_persists_private_confirmed_recovery(tmp_path):
     assert invoice["state"] == "unmatched"
     assert invoice["recovery_history"][0]["recovered_by"] == "20"
     assert invoice["settlement_notifications"]["suppressed_at"]
-    assert "no se generará otra factura" in message.reply_text.await_args.args[0]
+    response = message.reply_text.await_args.args[0]
+    assert f"Miembro: {expected_display_name} (member-001)" in response
+    assert "Periodo: 2026-11" in response
+    assert "Estado de membresía: pagado → pendiente de pago" in response
+    assert "Estado de factura: settled → unmatched" in response
+    assert "Avisos pendientes suprimidos: 1" in response
+    assert "No se generará otra factura" in response
+    assert PAYMENT_HASH not in response
+    assert "lnbc-original-invoice" not in response
 
 
 def test_recovered_invoice_does_not_deliver_stale_settlement_notifications():
