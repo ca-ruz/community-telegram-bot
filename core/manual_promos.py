@@ -246,6 +246,7 @@ def format_manual_promo_caption(
     community_group_url="",
     reminder_event=None,
     now=None,
+    reminder_events=None,
 ):
     """Build the final HTML caption for a manually staged event promo."""
     linked_events = promo.get("linked_events") or []
@@ -262,11 +263,15 @@ def format_manual_promo_caption(
 
     if linked_events:
         sections = [escape(publication_text)] if publication_text else []
-        if reminder_event:
+        reminder_events = reminder_events or (
+            [reminder_event] if reminder_event else []
+        )
+        if reminder_events:
+            event_names = " + ".join(
+                event.get("summary", "Evento") for event in reminder_events
+            )
             sections.append(
-                escape(
-                    f"🔔 Recordatorio: {reminder_event.get('summary', 'Evento')}"
-                )
+                escape(f"🔔 Recordatorio: {event_names}")
             )
         for event in linked_events:
             sections.append(_format_linked_event_section(event))
@@ -421,6 +426,7 @@ async def deliver_manual_promo(
     reminder_event=None,
     reminder_key=None,
     group_notification_categories=None,
+    reminder_events=None,
 ):
     """Deliver one promo stage to subscribers and broadcast groups."""
     reminders_sent = promo.setdefault("reminders_sent", {})
@@ -448,6 +454,7 @@ async def deliver_manual_promo(
         promo,
         community_group_url,
         reminder_event=reminder_event,
+        reminder_events=reminder_events,
     )
 
     for subscriber_id in subscribers:
@@ -576,9 +583,9 @@ def _parse_manual_event_time(event_start):
     return event_time
 
 
-def _linked_event_reminder_key(event, stage):
-    """Build a persistent reminder key for one linked event segment."""
-    return f"linked:{event['event_id']}:{stage}"
+def _linked_event_reminder_key(stage):
+    """Build a persistent reminder key shared by a linked promo stage."""
+    return f"linked:{stage}"
 
 
 async def _check_linked_manual_promo_reminders(
@@ -595,7 +602,7 @@ async def _check_linked_manual_promo_reminders(
     morning_lead_hours,
     group_notification_categories,
 ):
-    """Deliver due reminders for each event in a linked promo."""
+    """Deliver one combined reminder for each due linked-promo stage."""
     linked_events = promo.get("linked_events") or []
 
     if promo.get("first_notification_at") and not promo.get(
@@ -627,6 +634,7 @@ async def _check_linked_manual_promo_reminders(
         return bool(any(result.values()))
 
     changed = False
+    due_events_by_stage = {}
     for event in linked_events:
         stage = get_manual_promo_stage(
             promo,
@@ -639,20 +647,7 @@ async def _check_linked_manual_promo_reminders(
         if stage is None:
             continue
 
-        result = await deliver_manual_promo(
-            context,
-            promo,
-            subscribers,
-            groups,
-            stage,
-            notification_preferences=notification_preferences,
-            community_group_url=community_group_url,
-            reminder_event=event,
-            reminder_key=_linked_event_reminder_key(event, stage),
-            group_notification_categories=group_notification_categories,
-        )
-        if any(result.values()):
-            changed = True
+        due_events_by_stage.setdefault(stage, []).append(event)
 
         try:
             event_time = _parse_manual_event_time(event["event_start"])
@@ -677,6 +672,50 @@ async def _check_linked_manual_promo_reminders(
             )
             if any(registered_result.values()):
                 changed = True
+
+    for stage, due_events in due_events_by_stage.items():
+        reminder_key = _linked_event_reminder_key(stage)
+        reminders_sent = promo.setdefault("reminders_sent", {})
+        group_reminders_sent = promo.setdefault("group_reminders_sent", {})
+
+        # Older versions tracked each linked event separately. Since every old
+        # caption already contained the whole linked promo, carry those sends
+        # forward to avoid resending the same stage after deployment.
+        legacy_keys = [
+            f"linked:{event['event_id']}:{stage}" for event in due_events
+        ]
+        has_legacy_keys = any(
+            key in reminders_sent or key in group_reminders_sent
+            for key in legacy_keys
+        )
+        legacy_subscribers = set(reminders_sent.get(reminder_key, []))
+        legacy_groups = set(group_reminders_sent.get(reminder_key, []))
+        for legacy_key in legacy_keys:
+            legacy_subscribers.update(reminders_sent.pop(legacy_key, []))
+            legacy_groups.update(group_reminders_sent.pop(legacy_key, []))
+        was_migrated = (
+            reminder_key not in reminders_sent
+            or reminder_key not in group_reminders_sent
+            or has_legacy_keys
+        )
+        reminders_sent[reminder_key] = sorted(legacy_subscribers)
+        group_reminders_sent[reminder_key] = sorted(legacy_groups)
+        changed = changed or was_migrated
+
+        result = await deliver_manual_promo(
+            context,
+            promo,
+            subscribers,
+            groups,
+            stage,
+            notification_preferences=notification_preferences,
+            community_group_url=community_group_url,
+            reminder_events=due_events,
+            reminder_key=reminder_key,
+            group_notification_categories=group_notification_categories,
+        )
+        if any(result.values()):
+            changed = True
 
     return changed
 
