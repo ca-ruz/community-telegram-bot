@@ -171,6 +171,8 @@ def test_lookup_invoice_normalizes_settled_response():
             "amount": "25000msat",
             "settled_at": 1_800_000_100,
             "preimage": "00" * 32,
+            "invoice": "lnbc-adopted-invoice",
+            "expires_at": 1_800_000_200,
         }
     )
     client = NwcInvoiceClient(NWC_URI, client_factory=lambda _: session)
@@ -183,6 +185,8 @@ def test_lookup_invoice_normalizes_settled_response():
     assert status.settled_at == 1_800_000_100
     assert status.preimage == "00" * 32
     assert status.state_present is True
+    assert status.invoice == "lnbc-adopted-invoice"
+    assert status.expires_at == 1_800_000_200
     assert status.is_settled is True
 
 

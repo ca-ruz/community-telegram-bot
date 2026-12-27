@@ -247,6 +247,41 @@ timestamp by itself never permits a replacement. The wallet must explicitly
 confirm expiry first; a replacement recalculates using the current quote and
 the saved first-day snapshot, when available.
 
+The verifier automatically creates and privately delivers a replacement after
+the wallet reports `expired` for the matching payment hash. Pending, missing,
+unmatched, and unknown wallet states never authorize a replacement. The member
+stays unpaid, and the old invoice remains in history with a link to its
+replacement. A replacement requires the billing period's saved first-day rate;
+if that rate is missing, the bot does not issue an invoice. Record a missing
+rate with `/paymentrate set | YYYY-MM | MXN/BTC | source` before retrying.
+
+NIP-47 `make_invoice` has no standard idempotency key. If invoice creation times
+out after the wallet may have created the invoice, the bot saves the attempt
+and does not retry automatically, to avoid creating a duplicate payable
+invoice. It privately alerts the payment administrators. Check the wallet for
+the member/period replacement before taking action. Only after confirming that
+no replacement invoice exists, an authorized administrator can run:
+
+```text
+/paymentrecover replacement <member-id> <YYYY-MM> confirm-no-invoice
+```
+
+This records the administrator confirmation and lets the next verification
+cycle retry. If the wallet did create an invoice, do not release the attempt.
+Instead adopt it by supplying its payment hash:
+
+```text
+/paymentrecover replacement <member-id> <YYYY-MM> adopt <payment-hash>
+```
+
+Adoption queries NWC and requires an explicit recognized wallet state, the exact
+payment hash, matching saved amount, and invoice text. A pending invoice is
+delivered to the member; an expired invoice becomes eligible for the next
+replacement cycle. A settled response is not enough to mark the member paid:
+the normal verifier still checks settlement evidence. Both actions are audited
+with the administrator ID. See the
+[NIP-47 specification](https://github.com/nostr-protocol/nips/blob/master/47.md#make_invoice).
+
 During the December 2026 promotion window only, a new December invoice offers
 two rate choices: the saved December 1 rate or the current live rate. The
 selected basis, exact sats amount, and 48-hour expiry are shown before

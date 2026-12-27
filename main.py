@@ -555,7 +555,7 @@ def main():
             BotCommand("members", "Administrar miembros"),
             BotCommand("payments", "Revisar pagos"),
             BotCommand("paymentrate", "Consultar o registrar tipo de cambio"),
-            BotCommand("paymentrecover", "Recuperar una liquidación falsa"),
+            BotCommand("paymentrecover", "Recuperar estados de pagos"),
             BotCommand("paymenttest", "Probar pagos NWC"),
             BotCommand("memberinvoice", "Probar una factura de miembro"),
         ]
@@ -570,7 +570,7 @@ def main():
                     BotCommand("members", "Administrar miembros"),
                     BotCommand("payments", "Revisar pagos"),
                     BotCommand("paymentrate", "Consultar o registrar tipo de cambio"),
-                    BotCommand("paymentrecover", "Recuperar una liquidación falsa"),
+                    BotCommand("paymentrecover", "Recuperar estados de pagos"),
                     BotCommand("memberinvoice", "Probar una factura de miembro"),
                 ],
                 scope=BotCommandScopeChat(chat_id=CONFIG['PAYMENT_ADMIN_ID']),
@@ -611,7 +611,11 @@ def main():
             )
 
     async def payment_verification_job(context):
-        await check_payment_invoice_status(config=CONFIG, state=STATE)
+        await check_payment_invoice_status(
+            config=CONFIG,
+            state=STATE,
+            context=context,
+        )
         await deliver_membership_settlement_notifications(
             context,
             config=CONFIG,
