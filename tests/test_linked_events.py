@@ -42,9 +42,12 @@ class FakeBot:
 
     def __init__(self):
         self.sent = []
+        self.fail_chat_ids = set()
 
     async def send_photo(self, chat_id, photo, caption, parse_mode):
         """Record a photo delivery."""
+        if chat_id in self.fail_chat_ids:
+            raise RuntimeError("Simulated Telegram delivery failure.")
         self.sent.append({
             "chat_id": chat_id,
             "photo": photo,
@@ -228,8 +231,8 @@ def test_linked_caption_adjusts_publication_text_to_first_event_date():
     assert promo["text"] == "Este viernes llegan los eventos."
 
 
-def test_linked_reminders_use_per_event_keys_and_deduplicate(tmp_path):
-    """Each linked event gets its own reminder stage and sends only once."""
+def test_linked_reminders_keep_distinct_stages_and_deduplicate(tmp_path):
+    """Events due at different stages still produce one send per stage."""
     promo = manual_promos.build_manual_promo(
         "linked-1",
         "Meetup + Coffee",
@@ -274,12 +277,137 @@ def test_linked_reminders_use_per_event_keys_and_deduplicate(tmp_path):
 
     assert len(bot.sent) == 4
     assert set(promo["reminders_sent"]) == {
-        "linked:event-1:24h",
-        "linked:event-2:same_day",
+        "linked:24h",
+        "linked:same_day",
     }
     assert all("🔔 Recordatorio:" in message["caption"] for message in bot.sent)
     assert any("Recordatorio: Meetup" in message["caption"] for message in bot.sent)
     assert any("Recordatorio: Coffee" in message["caption"] for message in bot.sent)
+
+
+def _build_same_stage_linked_promo():
+    """Build a linked promo with two events due for the 24-hour stage."""
+    promo = manual_promos.build_manual_promo(
+        "linked-1",
+        "Meetup + Coffee",
+        "2026-10-16T11:00:00-06:00",
+        "Dos eventos.",
+        "photo-id",
+        linked_events=[
+            build_linked_event(
+                "event-1",
+                "Meetup",
+                "2026-10-16T11:00:00-06:00",
+                display_order=0,
+            ),
+            build_linked_event(
+                "event-2",
+                "Coffee",
+                "2026-10-16T12:00:00-06:00",
+                display_order=1,
+            ),
+        ],
+    )
+    promo["status"] = "active"
+    return promo
+
+
+def _linked_reminder_config(tmp_path):
+    """Return the minimal reminder configuration for linked-event tests."""
+    return {
+        "MANUAL_PROMOS_FILE": str(tmp_path / "manual_promos.json"),
+        "REMINDER_RULES": {"24h": timedelta(days=1)},
+    }
+
+
+def test_linked_reminders_combine_events_due_at_the_same_stage(tmp_path):
+    """Same-stage linked events are named in one notification per recipient."""
+    promo = _build_same_stage_linked_promo()
+    state = {
+        "subscribers": {101},
+        "groups": {-100},
+        "manual_promos": {"linked-1": promo},
+        "event_registrations": {},
+    }
+    bot = FakeBot()
+    context = SimpleNamespace(bot=bot)
+
+    with patch.object(manual_promos, "datetime", FrozenDateTime):
+        asyncio.run(
+            manual_promos.check_manual_promo_reminders(
+                context,
+                _linked_reminder_config(tmp_path),
+                state,
+            )
+        )
+        asyncio.run(
+            manual_promos.check_manual_promo_reminders(
+                context,
+                _linked_reminder_config(tmp_path),
+                state,
+            )
+        )
+
+    assert len(bot.sent) == 2
+    assert set(promo["reminders_sent"]) == {"linked:24h"}
+    assert all(
+        "🔔 Recordatorio: Meetup + Coffee" in message["caption"]
+        for message in bot.sent
+    )
+
+
+def test_linked_reminders_migrate_existing_per_event_delivery_state(tmp_path):
+    """Legacy sends count toward consolidated delivery and are not repeated."""
+    promo = _build_same_stage_linked_promo()
+    promo["reminders_sent"] = {"linked:event-1:24h": [101]}
+    promo["group_reminders_sent"] = {"linked:event-1:24h": [-100]}
+    state = {
+        "subscribers": {101, 202},
+        "groups": {-100, -200},
+        "manual_promos": {"linked-1": promo},
+        "event_registrations": {},
+    }
+    bot = FakeBot()
+    context = SimpleNamespace(bot=bot)
+
+    with patch.object(manual_promos, "datetime", FrozenDateTime):
+        asyncio.run(
+            manual_promos.check_manual_promo_reminders(
+                context,
+                _linked_reminder_config(tmp_path),
+                state,
+            )
+        )
+
+    assert {message["chat_id"] for message in bot.sent} == {202, -200}
+    assert promo["reminders_sent"]["linked:24h"] == [101, 202]
+    assert promo["group_reminders_sent"]["linked:24h"] == [-200, -100]
+    assert "linked:event-1:24h" not in promo["reminders_sent"]
+    assert "linked:event-1:24h" not in promo["group_reminders_sent"]
+
+
+def test_linked_reminders_retry_only_failed_recipients(tmp_path):
+    """A failed delivery retries without duplicating successful sends."""
+    promo = _build_same_stage_linked_promo()
+    state = {
+        "subscribers": {101, 202},
+        "groups": {-100},
+        "manual_promos": {"linked-1": promo},
+        "event_registrations": {},
+    }
+    bot = FakeBot()
+    bot.fail_chat_ids.add(101)
+    context = SimpleNamespace(bot=bot)
+    config = _linked_reminder_config(tmp_path)
+
+    with patch.object(manual_promos, "datetime", FrozenDateTime):
+        asyncio.run(manual_promos.check_manual_promo_reminders(context, config, state))
+        bot.fail_chat_ids.clear()
+        asyncio.run(manual_promos.check_manual_promo_reminders(context, config, state))
+
+    assert [message["chat_id"] for message in bot.sent].count(101) == 1
+    assert [message["chat_id"] for message in bot.sent].count(202) == 1
+    assert [message["chat_id"] for message in bot.sent].count(-100) == 1
 
 
 def test_cleanup_removes_expired_linked_event_registrations():

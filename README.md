@@ -10,7 +10,7 @@ and AI-assisted event promotions.
 *   **Voice Feedback (TTS):** When you interact via voice, the bot responds with voice messages using OpenAI TTS, allowing for a fully hands-free experience.
 *   **Calendar Management:** Create, edit, and delete Google Calendar events directly from Telegram with the `/addevent`, `/editevent`, and `/deleteevent` commands.
 *   **Proactive AI Marketing:** Automatically detects new calendar events and offers to generate AI-powered flyers and Telegram posts using GPT-4o and configurable GPT Image models.
-*   **Manual Event Promos:** Admins can upload an existing flyer and publication text with `/manualpromo`; the bot schedules delivery without calling OpenAI.
+*   **Manual Event Promos:** Admins can upload an existing flyer and publication text with `/manualpromo`; the bot schedules delivery without calling OpenAI. Linked events due at the same reminder stage are consolidated into one notification.
 *   **Interactive Refinement:** Don't like a draft? Just reply to it with instructions (e.g., "Make it more professional") and the AI will regenerate it.
 *   **Automated Reminders:** Notifies eligible DMs and configured groups at 1 week, 3 days, and 24 hours before an event, followed by a configurable same-day reminder (default 1:00 PM). Events before that time use the configured morning fallback.
 *   **Notification Preferences:** Users can choose event, coffee-host, and membership notification categories from `/suscripciones`.
