@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import os
 import logging
 from datetime import datetime, timezone
@@ -78,6 +79,10 @@ from tools.local.meetup_ics import (
 )
 from core.community_timezone import configure_community_timezone
 from core.membership_invoice_policy import membership_invoice_policy_summary
+from core.payment_sheets import (
+    payment_sheets_enabled,
+    sync_membership_payment_state_to_sheets,
+)
 from services.openai_service import OpenAIService
 
 # Load environment
@@ -308,6 +313,19 @@ CONFIG = {
     ),
     'PAYMENT_DELIVERY_MODE': os.getenv('PAYMENT_DELIVERY_MODE', 'off'),
     'PAYMENT_PILOT_MEMBER_IDS': os.getenv('PAYMENT_PILOT_MEMBER_IDS', ''),
+    'PAYMENT_SHEETS_SPREADSHEET_ID': parse_env_string(
+        'PAYMENT_SHEETS_SPREADSHEET_ID', ''
+    ),
+    'PAYMENT_SHEETS_WORKSHEET_NAME': parse_env_string(
+        'PAYMENT_SHEETS_WORKSHEET_NAME', ''
+    ),
+    'PAYMENT_SHEETS_CREDENTIALS_FILE': parse_env_string(
+        'PAYMENT_SHEETS_CREDENTIALS_FILE', 'google_calendar.json'
+    ),
+    'PAYMENT_SHEETS_COLUMN_MAP': os.getenv('PAYMENT_SHEETS_COLUMN_MAP', ''),
+    'PAYMENT_SHEETS_SYNC_INTERVAL_SECONDS': parse_positive_env_int(
+        'PAYMENT_SHEETS_SYNC_INTERVAL_SECONDS', 300
+    ),
     'EVENT_SAME_DAY_REMINDER_HOUR': parse_env_int('EVENT_SAME_DAY_REMINDER_HOUR', 13),
     'EVENT_MORNING_REMINDER_LEAD_HOURS': parse_env_int('EVENT_MORNING_REMINDER_LEAD_HOURS', 2),
     'REMINDERS_FILE': "data/sent_reminders.json",
@@ -627,6 +645,27 @@ def main():
             state=STATE,
         )
 
+    async def payment_sheets_sync_job(context):
+        payment_state_snapshot = copy.deepcopy(STATE.get('payment_state', {}))
+        members_snapshot = copy.deepcopy(STATE.get('members', {}))
+        try:
+            result = await asyncio.to_thread(
+                sync_membership_payment_state_to_sheets,
+                CONFIG,
+                payment_state_snapshot,
+                members_snapshot,
+            )
+        except Exception:
+            logger.exception("Could not sync membership payment records to Sheets.")
+            return
+        if result.get('enabled'):
+            logger.info(
+                "Membership Sheets sync completed: appended=%s updated=%s unchanged=%s.",
+                result.get('appended', 0),
+                result.get('updated', 0),
+                result.get('unchanged', 0),
+            )
+
     async def coworking_job(context):
         await check_coworking_notifications(context, config=CONFIG, state=STATE)
 
@@ -652,6 +691,20 @@ def main():
             roster_export_job,
             interval=CONFIG['ROSTER_EXPORT_INTERVAL_SECONDS'],
             first=70,
+        )
+    payment_sheets_requested = bool(
+        CONFIG['PAYMENT_SHEETS_SPREADSHEET_ID']
+        or CONFIG['PAYMENT_SHEETS_WORKSHEET_NAME']
+    )
+    if payment_sheets_enabled(CONFIG):
+        job_queue.run_repeating(
+            payment_sheets_sync_job,
+            interval=CONFIG['PAYMENT_SHEETS_SYNC_INTERVAL_SECONDS'],
+            first=15,
+        )
+    elif payment_sheets_requested:
+        logger.error(
+            "Payment Sheets sync requires both spreadsheet ID and worksheet name."
         )
     job_queue.run_repeating(
         monthly_rate_snapshot_job,
