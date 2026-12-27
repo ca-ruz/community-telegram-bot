@@ -247,6 +247,21 @@ timestamp by itself never permits a replacement. The wallet must explicitly
 confirm expiry first; a replacement recalculates using the current quote and
 the saved first-day snapshot, when available.
 
+The verifier automatically creates and privately delivers a replacement after
+the wallet reports `expired` for the matching payment hash. Pending, missing,
+unmatched, and unknown wallet states never authorize a replacement. The member
+stays unpaid, and the old invoice remains in history with a link to its
+replacement. A replacement requires the billing period's saved first-day rate;
+if that rate is missing, the bot does not issue an invoice. Record a missing
+rate with `/paymentrate set | YYYY-MM | MXN/BTC | source` before retrying.
+
+NIP-47 `make_invoice` has no standard idempotency key. If invoice creation times
+out after the wallet may have created the invoice, the bot saves the attempt
+and does not retry automatically, to avoid creating a duplicate payable
+invoice. Check the wallet for the member/period replacement before taking
+manual recovery action; do not clear the saved attempt until the wallet state
+is confirmed. See the [NIP-47 specification](https://github.com/nostr-protocol/nips/blob/master/47.md#make_invoice).
+
 During the December 2026 promotion window only, a new December invoice offers
 two rate choices: the saved December 1 rate or the current live rate. The
 selected basis, exact sats amount, and 48-hour expiry are shown before
