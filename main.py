@@ -611,7 +611,11 @@ def main():
             )
 
     async def payment_verification_job(context):
-        await check_payment_invoice_status(config=CONFIG, state=STATE)
+        await check_payment_invoice_status(
+            config=CONFIG,
+            state=STATE,
+            context=context,
+        )
         await deliver_membership_settlement_notifications(
             context,
             config=CONFIG,
