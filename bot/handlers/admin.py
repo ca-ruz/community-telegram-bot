@@ -916,6 +916,18 @@ async def payment_recover(
         )
         return
 
+    payment_member_before = (
+        state.get("payment_state", {})
+        .get("periods", {})
+        .get(arguments[1], {})
+        .get("members", {})
+        .get(arguments[0], {})
+    )
+    previous_member_status = (
+        str(payment_member_before.get("status", "unpaid"))
+        if isinstance(payment_member_before, dict)
+        else "unknown"
+    )
     try:
         normalized_state, recovery = recover_false_membership_settlement(
             state.get("payment_state", {}),
@@ -947,12 +959,26 @@ async def payment_recover(
         return
 
     state["payment_state"] = normalized_state
+    member = state.get("members", {}).get(recovery["member_id"], {})
+    member_name = member.get("name") if isinstance(member, dict) else None
+    if not isinstance(member_name, str) or not member_name.strip():
+        member_name = "Sin nombre"
+    member_status_labels = {
+        "paid": "pagado",
+        "unpaid": "pendiente de pago",
+    }
+    before_status = member_status_labels.get(
+        previous_member_status,
+        previous_member_status,
+    )
+    after_status = member_status_labels["unpaid"]
     await update.message.reply_text(
         "✅ Recuperación aplicada.\n"
-        f"Miembro: {recovery['member_id']}\n"
+        f"Miembro: {member_name} ({recovery['member_id']})\n"
         f"Periodo: {recovery['period']}\n"
-        "Estado: pendiente de reconciliación; no se generará otra factura "
-        "hasta que la cartera confirme el vencimiento.\n"
+        f"Estado de membresía: {before_status} → {after_status}\n"
+        "Estado de factura: settled → unmatched (pendiente de conciliación).\n"
+        "No se generará otra factura hasta que la cartera confirme el vencimiento.\n"
         f"Avisos pendientes suprimidos: {recovery['suppressed_notifications']}. "
         "Los avisos ya enviados no se pueden retirar."
     )
