@@ -126,6 +126,11 @@ The membership payment workflow uses these additional variables:
 
 The bot sends public payment reminders only to groups assigned to the `payments` category and private reminders only to active unpaid members whose payment notifications are enabled. Use `/groupnotifications` in the administrator chat to inspect or change group categories. Payment state, member data, notification preferences, logs, `.env`, and service-account credentials are runtime data and must not be committed.
 
+Optional Google Sheets payment reconciliation is configured separately and
+keeps local payment state authoritative. See
+[Google Sheets Payment Sync](docs/google-sheets-payment-sync.md) for the test
+worksheet schema, service-account access, and deployment settings.
+
 The primary administrator can use `/paymenttest` to create one isolated
 low-value NWC invoice and `/paymenttest status` to inspect it. The test amount
 is capped at 100 sats, is sent only to the administrator, and is stored outside
