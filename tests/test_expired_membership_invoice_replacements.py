@@ -100,6 +100,8 @@ def _config(tmp_path):
         "PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json"),
         "PAYMENT_VERIFICATION_ENABLED": True,
         "PAYMENT_NWC_URI": NWC_URI,
+        "ADMIN_ID": 10,
+        "PAYMENT_ADMIN_ID": 20,
         "PAYMENT_EXCHANGE_RATE_URL": "https://example.test/rate",
         "PAYMENT_EXCHANGE_RATE_CACHE_FILE": str(tmp_path / "rate.json"),
         "PAYMENT_MONTHLY_EXCHANGE_RATES_FILE": str(
@@ -273,13 +275,14 @@ def test_non_explicit_expiry_never_creates_a_replacement(
     config = _config(tmp_path)
     _set_rate_snapshot(config)
     state = _state()
+    context = _context()
 
     asyncio.run(
         check_payment_invoice_status(
             config,
             state,
             now=CHECKED_AT,
-            context=_context(),
+            context=context,
         )
     )
 
@@ -294,13 +297,14 @@ def test_missing_first_day_rate_does_not_create_replacement(monkeypatch, tmp_pat
     _install_fakes(monkeypatch)
     config = _config(tmp_path)
     state = _state()
+    context = _context()
 
     asyncio.run(
         check_payment_invoice_status(
             config,
             state,
             now=CHECKED_AT,
-            context=_context(),
+            context=context,
         )
     )
 
@@ -321,13 +325,14 @@ def test_ambiguous_creation_timeout_is_not_retried_after_restart(
     config = _config(tmp_path)
     _set_rate_snapshot(config)
     state = _state()
+    context = _context()
 
     asyncio.run(
         check_payment_invoice_status(
             config,
             state,
             now=CHECKED_AT,
-            context=_context(),
+            context=context,
         )
     )
     restarted = {
@@ -342,7 +347,7 @@ def test_ambiguous_creation_timeout_is_not_retried_after_restart(
             config,
             restarted,
             now=CHECKED_AT,
-            context=_context(),
+            context=context,
         )
     )
 
@@ -352,6 +357,13 @@ def test_ambiguous_creation_timeout_is_not_retried_after_restart(
     assert len(FakeNwcClient.make_calls) == 1
     assert old_invoice["replacement_attempt_started_at"] is not None
     assert old_invoice["replaced_by_payment_hash"] is None
+    assert {chat_id for chat_id, _text in context.bot.message_calls} == {10, 20}
+    assert all(
+        "confirm-no-invoice" in text
+        for _chat_id, text in context.bot.message_calls
+    )
+    assert old_invoice["replacement_attempt_alert_sent_to"] == [10, 20]
+    assert len(context.bot.message_calls) == 2
 
 
 def test_failed_delivery_retries_without_creating_another_invoice(

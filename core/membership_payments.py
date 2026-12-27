@@ -205,6 +205,37 @@ def _normalize_settlement_recovery_history(raw_history):
     return history
 
 
+def _normalize_replacement_attempt_recovery_history(raw_history):
+    """Normalize audit entries for manually released replacement attempts."""
+    if not isinstance(raw_history, list):
+        return []
+    history = []
+    for entry in raw_history:
+        if not isinstance(entry, dict):
+            continue
+        recovered_at = entry.get("recovered_at")
+        if not isinstance(recovered_at, str) or not recovered_at:
+            continue
+        history.append({
+            "attempted_at": (
+                entry.get("attempted_at")
+                if isinstance(entry.get("attempted_at"), str)
+                else None
+            ),
+            "recovered_at": recovered_at,
+            "recovered_by": str(entry.get("recovered_by", "")),
+            "operator_confirmed_no_invoice": (
+                entry.get("operator_confirmed_no_invoice") is True
+            ),
+            "adopted_payment_hash": (
+                entry.get("adopted_payment_hash")
+                if isinstance(entry.get("adopted_payment_hash"), str)
+                else None
+            ),
+        })
+    return history
+
+
 def _normalize_payment_invoice(raw_invoice):
     """Normalize one persisted invoice record without exposing credentials."""
     if not isinstance(raw_invoice, dict):
@@ -255,6 +286,29 @@ def _normalize_payment_invoice(raw_invoice):
             raw_invoice.get("replacement_attempt_started_at")
             if isinstance(raw_invoice.get("replacement_attempt_started_at"), str)
             else None
+        ),
+        "replacement_attempt_amount_msat": _normalize_invoice_integer(
+            raw_invoice.get("replacement_attempt_amount_msat")
+        ),
+        "replacement_attempt_expiry_seconds": _normalize_invoice_integer(
+            raw_invoice.get("replacement_attempt_expiry_seconds")
+        ),
+        "replacement_attempt_pricing_snapshot": (
+            raw_invoice.get("replacement_attempt_pricing_snapshot")
+            if isinstance(raw_invoice.get("replacement_attempt_pricing_snapshot"), dict)
+            else None
+        ),
+        "replacement_attempt_alert_sent_to": [
+            user_id
+            for raw_user_id in raw_invoice.get(
+                "replacement_attempt_alert_sent_to", []
+            )
+            if (user_id := _normalize_user_id(raw_user_id)) is not None
+        ],
+        "replacement_attempt_recovery_history": (
+            _normalize_replacement_attempt_recovery_history(
+                raw_invoice.get("replacement_attempt_recovery_history")
+            )
         ),
         "replacement_delivery_sent_at": (
             raw_invoice.get("replacement_delivery_sent_at")
@@ -817,6 +871,9 @@ def begin_payment_invoice_replacement(
     period,
     member_id,
     expired_payment_hash,
+    expected_amount_msat,
+    pricing_snapshot,
+    expiry_seconds,
     attempted_at=None,
 ):
     """Persist one replacement attempt after confirmed expiry, at most once."""
@@ -867,8 +924,201 @@ def begin_payment_invoice_replacement(
     expired_invoice["replacement_attempt_started_at"] = _timestamp_string(
         attempted_at
     )
+    expired_invoice["replacement_attempt_amount_msat"] = _normalize_invoice_integer(
+        expected_amount_msat
+    )
+    expired_invoice["replacement_attempt_expiry_seconds"] = (
+        _normalize_invoice_integer(expiry_seconds)
+    )
+    expired_invoice["replacement_attempt_pricing_snapshot"] = (
+        dict(pricing_snapshot) if isinstance(pricing_snapshot, dict) else None
+    )
+    expired_invoice["replacement_attempt_alert_sent_to"] = []
     member_record["payment_invoices"] = invoices
     return normalized_state, True
+
+
+def recover_ambiguous_payment_invoice_replacement(
+    payment_state,
+    period,
+    member_id,
+    actor_id,
+    now=None,
+):
+    """Release one ambiguous replacement attempt after admin wallet review."""
+    period_key = _normalize_period_key(period)
+    member_key = str(member_id).strip()
+    actor_key = _normalize_user_id(actor_id)
+    if period_key is None:
+        raise ValueError("A valid billing period is required.")
+    if actor_key is None:
+        raise ValueError("A valid administrator ID is required.")
+
+    normalized_state = migrate_payment_state(payment_state)
+    member_record = (
+        normalized_state["periods"].get(period_key, {})
+        .get("members", {})
+        .get(member_key)
+    )
+    if not isinstance(member_record, dict):
+        raise KeyError(f"Payment member does not exist: {member_key}")
+
+    invoices = _normalize_payment_invoices(member_record.get("payment_invoices"))
+    attempted_invoices = [
+        invoice
+        for invoice in invoices.values()
+        if invoice["state"] == "expired"
+        and invoice["expiry_confirmed"] is True
+        and invoice.get("replacement_attempt_started_at")
+        and not invoice.get("replaced_by_payment_hash")
+    ]
+    if len(attempted_invoices) != 1:
+        raise PaymentInvoiceConflict(
+            "Recovery requires exactly one ambiguous replacement attempt."
+        )
+    if member_record.get("status") == "paid" or any(
+        invoice["state"] == "settled" for invoice in invoices.values()
+    ):
+        raise PaymentInvoiceConflict(
+            f"Cannot retry a replacement for an already paid member: {member_key}"
+        )
+
+    invoice = attempted_invoices[0]
+    recovered_at = _timestamp_string(now)
+    history = invoice.setdefault("replacement_attempt_recovery_history", [])
+    history.append({
+        "attempted_at": invoice["replacement_attempt_started_at"],
+        "recovered_at": recovered_at,
+        "recovered_by": str(actor_key),
+        "operator_confirmed_no_invoice": True,
+        "adopted_payment_hash": None,
+    })
+    invoice["replacement_attempt_started_at"] = None
+    invoice["replacement_attempt_alert_sent_to"] = []
+    member_record["payment_invoices"] = invoices
+    return normalized_state, {
+        "member_id": member_key,
+        "period": period_key,
+        "payment_hash": invoice["payment_hash"],
+        "recovered_at": recovered_at,
+    }
+
+
+async def adopt_ambiguous_payment_invoice_replacement(
+    payment_state,
+    period,
+    member_id,
+    replacement_payment_hash,
+    config,
+    actor_id,
+    now=None,
+):
+    """Adopt a wallet-created invoice after verifying its identity and amount."""
+    period_key = _normalize_period_key(period)
+    member_key = str(member_id).strip()
+    replacement_hash = str(replacement_payment_hash).strip().lower()
+    actor_key = _normalize_user_id(actor_id)
+    if period_key is None:
+        raise ValueError("A valid billing period is required.")
+    if actor_key is None:
+        raise ValueError("A valid administrator ID is required.")
+    if len(replacement_hash) != 64:
+        raise ValueError("The replacement payment hash must be 64 hex characters.")
+    try:
+        bytes.fromhex(replacement_hash)
+    except ValueError as exc:
+        raise ValueError("The replacement payment hash must be hexadecimal.") from exc
+
+    normalized_state = migrate_payment_state(payment_state)
+    member_record = (
+        normalized_state["periods"].get(period_key, {})
+        .get("members", {})
+        .get(member_key)
+    )
+    if not isinstance(member_record, dict):
+        raise KeyError(f"Payment member does not exist: {member_key}")
+    invoices = _normalize_payment_invoices(member_record.get("payment_invoices"))
+    attempted_invoices = [
+        invoice
+        for invoice in invoices.values()
+        if invoice["state"] == "expired"
+        and invoice["expiry_confirmed"] is True
+        and invoice.get("replacement_attempt_started_at")
+        and not invoice.get("replaced_by_payment_hash")
+    ]
+    if len(attempted_invoices) != 1:
+        raise PaymentInvoiceConflict(
+            "Adoption requires exactly one unresolved replacement attempt."
+        )
+    if member_record.get("status") == "paid" or any(
+        invoice["state"] == "settled" for invoice in invoices.values()
+    ):
+        raise PaymentInvoiceConflict(
+            f"Cannot adopt a replacement for an already paid member: {member_key}"
+        )
+
+    expired_invoice = attempted_invoices[0]
+    expected_amount = expired_invoice.get("replacement_attempt_amount_msat")
+    pricing_snapshot = expired_invoice.get("replacement_attempt_pricing_snapshot")
+    expiry_seconds = expired_invoice.get("replacement_attempt_expiry_seconds")
+    if expected_amount is None or not isinstance(pricing_snapshot, dict):
+        raise PaymentInvoiceConflict(
+            "The replacement attempt is missing its saved amount or pricing snapshot."
+        )
+    if not str(config.get("PAYMENT_NWC_URI", "")).strip():
+        raise ValueError("The NWC connection is not configured.")
+
+    status = await NwcInvoiceClient(config["PAYMENT_NWC_URI"]).lookup_invoice(
+        payment_hash=replacement_hash
+    )
+    if status.payment_hash.strip().lower() != replacement_hash:
+        raise PaymentInvoiceConflict("The wallet returned a different payment hash.")
+    if not status.state_present or status.state not in {"pending", "settled", "expired"}:
+        raise PaymentInvoiceConflict("The wallet did not return a recognized explicit state.")
+    if status.amount_msat != expected_amount:
+        raise PaymentInvoiceConflict("The wallet invoice amount does not match the saved quote.")
+    if not status.invoice:
+        raise PaymentInvoiceConflict("The wallet did not return the invoice text.")
+
+    expired_hash = expired_invoice["payment_hash"]
+    adopted_invoice = {
+        "invoice": status.invoice,
+        "payment_hash": replacement_hash,
+        "amount_msat": status.amount_msat,
+        "expires_at": status.expires_at,
+    }
+    normalized_state = record_replacement_payment_invoice(
+        normalized_state,
+        period_key,
+        member_key,
+        expired_hash,
+        adopted_invoice,
+        created_at=expired_invoice["replacement_attempt_started_at"],
+        pricing_snapshot=pricing_snapshot,
+        expiry_seconds=expiry_seconds,
+    )
+    updated_member = normalized_state["periods"][period_key]["members"][member_key]
+    updated_invoices = _normalize_payment_invoices(updated_member.get("payment_invoices"))
+    adopted_record = updated_invoices[replacement_hash]
+    if status.state == "expired":
+        adopted_record["state"] = "expired"
+        adopted_record["expiry_confirmed"] = True
+    updated_member["payment_invoices"] = updated_invoices
+    old_invoice = updated_invoices[expired_hash]
+    old_invoice.setdefault("replacement_attempt_recovery_history", []).append({
+        "attempted_at": old_invoice.get("replacement_attempt_started_at"),
+        "recovered_at": _timestamp_string(now),
+        "recovered_by": str(actor_key),
+        "operator_confirmed_no_invoice": False,
+        "adopted_payment_hash": replacement_hash,
+    })
+    return normalized_state, {
+        "member_id": member_key,
+        "period": period_key,
+        "payment_hash": replacement_hash,
+        "wallet_state": status.state,
+        "invoice": adopted_invoice,
+    }
 
 
 def update_payment_invoice(
@@ -1342,6 +1592,9 @@ async def create_expired_payment_invoice_replacement(
             period,
             member_id,
             expired_payment_hash,
+            amount_msat,
+            pricing_snapshot,
+            expiry_seconds,
             attempted_at=created_at,
         )
         if not attempt_started:
@@ -2857,6 +3110,100 @@ async def process_expired_membership_invoice_replacements(
                         member_id,
                         period,
                     )
+
+    await deliver_ambiguous_replacement_attempt_alerts(context, config, state)
+
+
+async def deliver_ambiguous_replacement_attempt_alerts(context, config, state):
+    """Alert payment administrators once for each unresolved creation attempt."""
+    payment_state = state.get("payment_state", {})
+    periods = payment_state.get("periods", {})
+    if not isinstance(periods, dict):
+        return
+
+    admin_ids = []
+    for value in (config.get("PAYMENT_ADMIN_ID"), config.get("ADMIN_ID")):
+        admin_id = _normalize_user_id(value)
+        if admin_id is not None and admin_id not in admin_ids:
+            admin_ids.append(admin_id)
+    if not admin_ids:
+        return
+
+    members = state.get("members", {})
+    for period, period_state in periods.items():
+        period_members = period_state.get("members", {})
+        if not isinstance(period_members, dict):
+            continue
+        for member_id, member_record in period_members.items():
+            if not isinstance(member_record, dict):
+                continue
+            invoices = _normalize_payment_invoices(
+                member_record.get("payment_invoices")
+            )
+            for invoice in invoices.values():
+                if (
+                    invoice["state"] != "expired"
+                    or invoice["expiry_confirmed"] is not True
+                    or not invoice.get("replacement_attempt_started_at")
+                    or invoice.get("replaced_by_payment_hash")
+                ):
+                    continue
+                sent_to = set(invoice.get("replacement_attempt_alert_sent_to", []))
+                member = members.get(str(member_id), {})
+                member_name = str(member.get("name", member_id))
+                message = (
+                    "⚠️ Resultado ambiguo al crear una factura de reemplazo\n"
+                    f"Miembro: {member_name} ({member_id})\n"
+                    f"Periodo: {format_payment_period(period)}\n\n"
+                    "La cartera pudo haber creado la factura, pero el bot no "
+                    "recibió una respuesta confirmable. El bot no volverá a "
+                    "crearla automáticamente. Revisa la cartera antes de actuar.\n\n"
+                    "Si confirmas que NO existe una factura nueva, usa en privado:\n"
+                    f"/paymentrecover replacement {member_id} {period} "
+                    "confirm-no-invoice\n\n"
+                    "Si sí existe, no ejecutes ese comando. Usa adopt con su hash "
+                    "para que el bot consulte, valide y vincule esa factura:\n"
+                    f"/paymentrecover replacement {member_id} {period} adopt "
+                    "<payment-hash>"
+                )
+                for admin_id in admin_ids:
+                    if admin_id in sent_to:
+                        continue
+                    try:
+                        await context.bot.send_message(
+                            chat_id=admin_id,
+                            text=message,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not notify payment admin %s about an ambiguous "
+                            "replacement attempt for %s in %s.",
+                            admin_id,
+                            member_id,
+                            period,
+                        )
+                        continue
+
+                    sent_to.add(admin_id)
+                    invoice["replacement_attempt_alert_sent_to"] = sorted(sent_to)
+                    member_record["payment_invoices"] = invoices
+                    try:
+                        save_multi_period_payment_state(
+                            config["PAYMENT_STATE_FILE"],
+                            payment_state,
+                            raise_on_error=True,
+                        )
+                    except Exception:
+                        sent_to.remove(admin_id)
+                        invoice["replacement_attempt_alert_sent_to"] = sorted(
+                            sent_to
+                        )
+                        logger.exception(
+                            "Could not persist replacement-attempt alert delivery "
+                            "for %s in %s.",
+                            member_id,
+                            period,
+                        )
 
 
 async def _check_multi_period_payment_reminders(context, config, state, now, policy):

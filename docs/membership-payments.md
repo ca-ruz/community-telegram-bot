@@ -258,9 +258,29 @@ rate with `/paymentrate set | YYYY-MM | MXN/BTC | source` before retrying.
 NIP-47 `make_invoice` has no standard idempotency key. If invoice creation times
 out after the wallet may have created the invoice, the bot saves the attempt
 and does not retry automatically, to avoid creating a duplicate payable
-invoice. Check the wallet for the member/period replacement before taking
-manual recovery action; do not clear the saved attempt until the wallet state
-is confirmed. See the [NIP-47 specification](https://github.com/nostr-protocol/nips/blob/master/47.md#make_invoice).
+invoice. It privately alerts the payment administrators. Check the wallet for
+the member/period replacement before taking action. Only after confirming that
+no replacement invoice exists, an authorized administrator can run:
+
+```text
+/paymentrecover replacement <member-id> <YYYY-MM> confirm-no-invoice
+```
+
+This records the administrator confirmation and lets the next verification
+cycle retry. If the wallet did create an invoice, do not release the attempt.
+Instead adopt it by supplying its payment hash:
+
+```text
+/paymentrecover replacement <member-id> <YYYY-MM> adopt <payment-hash>
+```
+
+Adoption queries NWC and requires an explicit recognized wallet state, the exact
+payment hash, matching saved amount, and invoice text. A pending invoice is
+delivered to the member; an expired invoice becomes eligible for the next
+replacement cycle. A settled response is not enough to mark the member paid:
+the normal verifier still checks settlement evidence. Both actions are audited
+with the administrator ID. See the
+[NIP-47 specification](https://github.com/nostr-protocol/nips/blob/master/47.md#make_invoice).
 
 During the December 2026 promotion window only, a new December invoice offers
 two rate choices: the saved December 1 rate or the current live rate. The

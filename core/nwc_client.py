@@ -60,6 +60,8 @@ class NwcInvoiceStatus:
     settled_at: int | None
     preimage: str | None = None
     state_present: bool = True
+    invoice: str | None = None
+    expires_at: int | None = None
 
     @property
     def is_settled(self) -> bool:
@@ -257,6 +259,8 @@ def _normalize_status(payload: Any) -> NwcInvoiceStatus:
         settled_at=settled_at,
         preimage=_string_field_alias(payload, ("preimage", "payment_preimage")),
         state_present=state_present,
+        invoice=_string_field_alias(payload, ("invoice",)),
+        expires_at=_integer_field(payload, "expires_at"),
     )
 
 

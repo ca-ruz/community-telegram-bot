@@ -15,12 +15,15 @@ from core.membership_payments import (
     build_member,
     build_multi_period_payment_state,
     check_payment_invoice_status,
+    adopt_ambiguous_payment_invoice_replacement,
     deliver_membership_settlement_notifications,
     get_or_create_payment_invoice,
+    recover_ambiguous_payment_invoice_replacement,
     recover_false_membership_settlement,
     record_payment_invoice,
+    update_payment_invoice,
 )
-from core.nwc_client import NwcInvoiceClient
+from core.nwc_client import NwcInvoiceClient, NwcInvoiceStatus
 from tools.local.data_manager import load_json
 
 
@@ -95,6 +98,46 @@ def _settled_payment_state():
     record["status"] = "paid"
     record["paid_at"] = SETTLED_AT
     record["active_invoice_payment_hash"] = None
+    return payment_state
+
+
+def _ambiguous_replacement_state():
+    """Build an expired invoice with one unresolved replacement attempt."""
+    member = build_member("Ada", 101, "coworking")
+    payment_state = build_multi_period_payment_state(
+        {"member-001": member},
+        ["2026-11"],
+    )
+    payment_state = record_payment_invoice(
+        payment_state,
+        "2026-11",
+        "member-001",
+        {
+            "invoice": "lnbc-original-invoice",
+            "payment_hash": PAYMENT_HASH,
+            "amount_msat": 25_000,
+            "expires_at": 1_800_000_000,
+        },
+    )
+    payment_state = update_payment_invoice(
+        payment_state,
+        "2026-11",
+        "member-001",
+        PAYMENT_HASH,
+        state="expired",
+        expiry_confirmed=True,
+    )
+    invoice = payment_state["periods"]["2026-11"]["members"]["member-001"][
+        "payment_invoices"
+    ][PAYMENT_HASH]
+    invoice["replacement_attempt_started_at"] = RECOVERED_AT.isoformat()
+    invoice["replacement_attempt_amount_msat"] = 25_000
+    invoice["replacement_attempt_expiry_seconds"] = 86_400
+    invoice["replacement_attempt_pricing_snapshot"] = {
+        "amount_mxn": "1100",
+        "first_day_rate_mxn_per_btc": 2_000_000,
+    }
+    invoice["replacement_attempt_alert_sent_to"] = [20]
     return payment_state
 
 
@@ -206,8 +249,26 @@ def test_payment_recovery_requires_authorization_and_explicit_confirmation():
     """Unauthorized or unconfirmed commands cannot mutate payment state."""
     for user_id, arguments, chat_type, expected_reply in (
         (30, ["member-001", "2026-11", "confirm-unpaid"], "private", "permisos"),
+        (
+            30,
+            ["replacement", "member-001", "2026-11", "confirm-no-invoice"],
+            "private",
+            "permisos",
+        ),
         (20, ["member-001", "2026-11"], "private", "Uso:"),
+        (
+            20,
+            ["replacement", "member-001", "2026-11"],
+            "private",
+            "Uso:",
+        ),
         (20, ["member-001", "2026-11", "confirm-unpaid"], "group", "chat privado"),
+        (
+            20,
+            ["replacement", "member-001", "2026-11", "confirm-no-invoice"],
+            "group",
+            "chat privado",
+        ),
     ):
         message = SimpleNamespace(reply_text=AsyncMock())
         update = SimpleNamespace(
@@ -384,3 +445,256 @@ def test_recovered_invoice_settles_only_after_explicit_wallet_confirmation(
     assert [
         call.kwargs["chat_id"] for call in context.bot.send_message.await_args_list
     ] == [101, 42, 84]
+
+
+def test_ambiguous_replacement_recovery_requires_confirmed_wallet_review():
+    """Only an unresolved confirmed-expiry attempt can be released."""
+    recovered_state, result = recover_ambiguous_payment_invoice_replacement(
+        _ambiguous_replacement_state(),
+        "2026-11",
+        "member-001",
+        actor_id=20,
+        now=RECOVERED_AT,
+    )
+    invoice = recovered_state["periods"]["2026-11"]["members"]["member-001"][
+        "payment_invoices"
+    ][PAYMENT_HASH]
+    assert result["member_id"] == "member-001"
+    assert invoice["replacement_attempt_started_at"] is None
+    assert invoice["replacement_attempt_alert_sent_to"] == []
+    assert invoice["replacement_attempt_recovery_history"] == [{
+        "attempted_at": RECOVERED_AT.isoformat(),
+        "recovered_at": RECOVERED_AT.isoformat(),
+        "recovered_by": "20",
+        "operator_confirmed_no_invoice": True,
+        "adopted_payment_hash": None,
+    }]
+
+    with pytest.raises(PaymentInvoiceConflict):
+        recover_ambiguous_payment_invoice_replacement(
+            recovered_state,
+            "2026-11",
+            "member-001",
+            actor_id=20,
+            now=RECOVERED_AT,
+        )
+
+
+def test_payment_recover_command_releases_only_after_private_confirmation(
+    tmp_path,
+):
+    """The payment admin can release an attempt only with the explicit phrase."""
+    payment_state = _ambiguous_replacement_state()
+    member = build_member("Ada", 101, "coworking")
+    state = {
+        "payment_state": payment_state,
+        "members": {"member-001": member},
+    }
+    message = SimpleNamespace(reply_text=AsyncMock())
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=20),
+        effective_chat=SimpleNamespace(type="private"),
+        message=message,
+    )
+    config = {"PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json")}
+
+    asyncio.run(
+        payment_recover(
+            update,
+            SimpleNamespace(args=[
+                "replacement",
+                "member-001",
+                "2026-11",
+                "confirm-no-invoice",
+            ]),
+            primary_admin_id=10,
+            payment_admin_id=20,
+            state=state,
+            config=config,
+        )
+    )
+
+    record = state["payment_state"]["periods"]["2026-11"]["members"][
+        "member-001"
+    ]
+    persisted = load_json(config["PAYMENT_STATE_FILE"], {})
+    persisted_invoice = persisted["periods"]["2026-11"]["members"][
+        "member-001"
+    ]["payment_invoices"][PAYMENT_HASH]
+    assert record["payment_invoices"][PAYMENT_HASH][
+        "replacement_attempt_started_at"
+    ] is None
+    assert persisted_invoice["replacement_attempt_recovery_history"][0][
+        "operator_confirmed_no_invoice"
+    ] is True
+    assert "en el siguiente ciclo de verificación" in (
+        message.reply_text.await_args.args[0]
+    )
+
+
+def test_ambiguous_replacement_adoption_links_wallet_invoice_without_marking_paid(
+    monkeypatch,
+):
+    """A matching pending wallet invoice is linked, not recreated or settled."""
+    replacement_hash = "b" * 64
+
+    class FakeLookupClient:
+        async def lookup_invoice(self, *, payment_hash):
+            assert payment_hash == replacement_hash
+            return NwcInvoiceStatus(
+                payment_hash=replacement_hash,
+                state="pending",
+                amount_msat=25_000,
+                settled_at=None,
+                invoice="lnbc-wallet-created-invoice",
+                expires_at=1_800_086_400,
+                state_present=True,
+            )
+
+    monkeypatch.setattr(
+        membership_payments,
+        "NwcInvoiceClient",
+        lambda _uri: FakeLookupClient(),
+    )
+    initial_state = _ambiguous_replacement_state()
+    recovered_state, result = asyncio.run(
+        adopt_ambiguous_payment_invoice_replacement(
+            initial_state,
+            "2026-11",
+            "member-001",
+            replacement_hash,
+            {"PAYMENT_NWC_URI": NWC_URI},
+            actor_id=20,
+            now=RECOVERED_AT,
+        )
+    )
+
+    record = recovered_state["periods"]["2026-11"]["members"]["member-001"]
+    old_invoice = record["payment_invoices"][PAYMENT_HASH]
+    adopted = record["payment_invoices"][replacement_hash]
+    assert result["wallet_state"] == "pending"
+    assert result["invoice"]["invoice"] == "lnbc-wallet-created-invoice"
+    assert old_invoice["replaced_by_payment_hash"] == replacement_hash
+    assert old_invoice["replacement_attempt_recovery_history"][-1][
+        "adopted_payment_hash"
+    ] == replacement_hash
+    assert adopted["replaces_payment_hash"] == PAYMENT_HASH
+    assert adopted["pricing_snapshot"]["amount_mxn"] == "1100"
+    assert adopted["state"] == "pending"
+    assert record["status"] == "unpaid"
+
+
+def test_ambiguous_replacement_adoption_rejects_wallet_amount_mismatch(monkeypatch):
+    """A mismatched wallet result remains blocked and unchanged."""
+    replacement_hash = "c" * 64
+
+    class FakeLookupClient:
+        async def lookup_invoice(self, *, payment_hash):
+            return NwcInvoiceStatus(
+                payment_hash=payment_hash,
+                state="pending",
+                amount_msat=24_999,
+                settled_at=None,
+                invoice="lnbc-wrong-amount",
+                state_present=True,
+            )
+
+    monkeypatch.setattr(
+        membership_payments,
+        "NwcInvoiceClient",
+        lambda _uri: FakeLookupClient(),
+    )
+    initial_state = _ambiguous_replacement_state()
+    with pytest.raises(PaymentInvoiceConflict, match="amount"):
+        asyncio.run(
+            adopt_ambiguous_payment_invoice_replacement(
+                initial_state,
+                "2026-11",
+                "member-001",
+                replacement_hash,
+                {"PAYMENT_NWC_URI": NWC_URI},
+                actor_id=20,
+                now=RECOVERED_AT,
+            )
+        )
+    record = initial_state["periods"]["2026-11"]["members"]["member-001"]
+    assert replacement_hash not in record["payment_invoices"]
+    assert record["payment_invoices"][PAYMENT_HASH][
+        "replacement_attempt_started_at"
+    ] is not None
+
+
+def test_payment_recover_adopt_delivers_pending_invoice_to_member(monkeypatch, tmp_path):
+    """The private recovery command links and delivers the verified invoice."""
+    replacement_hash = "d" * 64
+
+    class FakeLookupClient:
+        async def lookup_invoice(self, *, payment_hash):
+            return NwcInvoiceStatus(
+                payment_hash=payment_hash,
+                state="pending",
+                amount_msat=25_000,
+                settled_at=None,
+                invoice="lnbc-wallet-created-invoice",
+                expires_at=1_800_086_400,
+                state_present=True,
+            )
+
+    monkeypatch.setattr(
+        membership_payments,
+        "NwcInvoiceClient",
+        lambda _uri: FakeLookupClient(),
+    )
+    member = build_member("Ada", 101, "coworking")
+    state = {
+        "payment_state": _ambiguous_replacement_state(),
+        "members": {"member-001": member},
+    }
+    bot = SimpleNamespace(
+        send_photo=AsyncMock(),
+        send_message=AsyncMock(),
+    )
+    reply_text = AsyncMock()
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=20),
+        effective_chat=SimpleNamespace(type="private"),
+        message=SimpleNamespace(reply_text=reply_text),
+    )
+    config = {
+        "PAYMENT_STATE_FILE": str(tmp_path / "payment_state.json"),
+        "PAYMENT_NWC_URI": NWC_URI,
+    }
+
+    asyncio.run(
+        payment_recover(
+            update,
+            SimpleNamespace(
+                args=[
+                    "replacement",
+                    "member-001",
+                    "2026-11",
+                    "adopt",
+                    replacement_hash,
+                ],
+                bot=bot,
+            ),
+            primary_admin_id=10,
+            payment_admin_id=20,
+            state=state,
+            config=config,
+        )
+    )
+
+    bot.send_photo.assert_awaited_once()
+    assert bot.send_photo.await_args.kwargs["chat_id"] == 101
+    assert bot.send_message.await_args.kwargs == {
+        "chat_id": 101,
+        "text": "lnbc-wallet-created-invoice",
+    }
+    adopted = state["payment_state"]["periods"]["2026-11"]["members"][
+        "member-001"
+    ]["payment_invoices"][replacement_hash]
+    assert adopted["replacement_delivery_sent_at"] is not None
+    assert state["payment_state"]["periods"]["2026-11"]["members"][
+        "member-001"
+    ]["status"] == "unpaid"

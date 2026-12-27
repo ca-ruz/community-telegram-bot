@@ -78,6 +78,7 @@ from core.membership_payments import (
     DECEMBER_RATE_CHOICE_FIRST_DAY,
     MEMBERSHIP_INVOICE_EXPIRY_SECONDS,
     MembershipInvoiceRequestsPaused,
+    PaymentInvoiceConflict,
     build_member,
     can_resend_payment_invoice,
     can_manage_payments,
@@ -91,7 +92,9 @@ from core.membership_payments import (
     next_billing_period,
     next_member_id,
     quote_member_payment_invoice,
+    adopt_ambiguous_payment_invoice_replacement,
     recover_false_membership_settlement,
+    recover_ambiguous_payment_invoice_replacement,
     save_multi_period_payment_state,
     save_members,
     save_payment_state,
@@ -333,6 +336,8 @@ async def help_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, admin_i
         "<code>/paymentrate list</code> - Consultar los tipos de cambio mensuales\n"
         "<code>/paymentrate set | AAAA-MM | MXN/BTC | fuente</code> - Registrar un tipo de cambio faltante\n"
         "<code>/paymentrecover member-007 2026-11 confirm-unpaid</code> - Recuperar una liquidación falsa\n"
+        "<code>/paymentrecover replacement member-007 2026-11 confirm-no-invoice</code> - Reintentar tras revisar la cartera\n"
+        "<code>/paymentrecover replacement member-007 2026-11 adopt HASH</code> - Vincular una factura creada por la cartera\n"
         "/paymenttest - Crear una factura privada de prueba\n"
         "/sendtest ID | mensaje - Enviar un mensaje de prueba a un usuario\n"
         "/broadcast - Send a manual message to all subscribers\n\n"
@@ -747,6 +752,164 @@ async def payment_recover(
         return
 
     arguments = getattr(context, "args", []) or []
+    if arguments and arguments[0].lower() == "replacement":
+        if len(arguments) == 5 and arguments[3].lower() == "adopt":
+            try:
+                normalized_state, recovery = (
+                    await adopt_ambiguous_payment_invoice_replacement(
+                        state.get("payment_state", {}),
+                        arguments[2],
+                        arguments[1],
+                        arguments[4],
+                        config,
+                        update.effective_user.id,
+                    )
+                )
+            except (KeyError, ValueError, PaymentInvoiceConflict) as exc:
+                await update.message.reply_text(
+                    f"❌ No se adoptó la factura: {exc}"
+                )
+                return
+            except Exception:
+                logger.exception(
+                    "Could not inspect an ambiguous replacement invoice for %s in %s.",
+                    arguments[1],
+                    arguments[2],
+                )
+                await update.message.reply_text(
+                    "❌ No se pudo consultar la cartera. El intento sigue bloqueado."
+                )
+                return
+
+            try:
+                save_multi_period_payment_state(
+                    config["PAYMENT_STATE_FILE"],
+                    normalized_state,
+                    raise_on_error=True,
+                )
+            except Exception:
+                logger.exception(
+                    "Could not persist adopted replacement for %s in %s.",
+                    recovery["member_id"],
+                    recovery["period"],
+                )
+                await update.message.reply_text(
+                    "❌ No se pudo guardar la factura adoptada. No se generó otra."
+                )
+                return
+
+            state["payment_state"] = normalized_state
+            member = state.get("members", {}).get(recovery["member_id"], {})
+            delivered = False
+            if recovery["wallet_state"] == "pending":
+                delivered = await deliver_member_payment_invoice(
+                    context,
+                    member.get("telegram_id"),
+                    str(member.get("name", "Miembro")),
+                    recovery["period"],
+                    "replacement",
+                    recovery["invoice"],
+                )
+                if delivered:
+                    adopted_record = state["payment_state"]["periods"][
+                        recovery["period"]
+                    ]["members"][recovery["member_id"]]["payment_invoices"][
+                        recovery["payment_hash"]
+                    ]
+                    adopted_record["replacement_delivery_sent_at"] = (
+                        datetime.now(timezone.utc).isoformat()
+                    )
+                    try:
+                        save_multi_period_payment_state(
+                            config["PAYMENT_STATE_FILE"],
+                            state["payment_state"],
+                            raise_on_error=True,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not persist adopted invoice delivery for %s in %s.",
+                            recovery["member_id"],
+                            recovery["period"],
+                        )
+            if recovery["wallet_state"] == "pending":
+                delivery_note = (
+                    "Se envió al miembro."
+                    if delivered
+                    else "La entrega falló; el bot la reintentará automáticamente."
+                )
+            elif recovery["wallet_state"] == "settled":
+                delivery_note = (
+                    "La cartera reporta settled; el verificador validará la liquidación "
+                    "antes de marcar el pago y notificar."
+                )
+            else:
+                delivery_note = (
+                    "La cartera reporta expired; el siguiente ciclo podrá crear "
+                    "otro reemplazo."
+                )
+            await update.message.reply_text(
+                "✅ Factura de reemplazo vinculada al periodo.\n"
+                f"Miembro: {member.get('name', recovery['member_id'])} "
+                f"({recovery['member_id']})\n"
+                f"Periodo: {recovery['period']}\n"
+                f"Estado reportado por la cartera: {recovery['wallet_state']}\n"
+                f"{delivery_note}"
+            )
+            return
+
+        if len(arguments) != 4 or arguments[3].lower() != "confirm-no-invoice":
+            await update.message.reply_text(
+                "Uso: /paymentrecover replacement <member-id> <AAAA-MM> "
+                "confirm-no-invoice\n"
+                "o: /paymentrecover replacement <member-id> <AAAA-MM> "
+                "adopt <payment-hash>\n"
+                "Usa confirm-no-invoice solo después de revisar la cartera."
+            )
+            return
+        try:
+            normalized_state, recovery = (
+                recover_ambiguous_payment_invoice_replacement(
+                    state.get("payment_state", {}),
+                    arguments[2],
+                    arguments[1],
+                    update.effective_user.id,
+                )
+            )
+        except (KeyError, ValueError) as exc:
+            await update.message.reply_text(
+                f"❌ No se liberó el intento de reemplazo: {exc}"
+            )
+            return
+
+        try:
+            save_multi_period_payment_state(
+                config["PAYMENT_STATE_FILE"],
+                normalized_state,
+                raise_on_error=True,
+            )
+        except Exception:
+            logger.exception(
+                "Could not persist replacement recovery for %s in %s.",
+                recovery["member_id"],
+                recovery["period"],
+            )
+            await update.message.reply_text(
+                "❌ No se pudo guardar la recuperación. El intento sigue bloqueado."
+            )
+            return
+
+        state["payment_state"] = normalized_state
+        member = state.get("members", {}).get(recovery["member_id"], {})
+        await update.message.reply_text(
+            "✅ Intento liberado para reintentar en el siguiente ciclo de "
+            "verificación.\n"
+            f"Miembro: {member.get('name', recovery['member_id'])} "
+            f"({recovery['member_id']})\n"
+            f"Periodo: {recovery['period']}\n"
+            "Confirmaste que revisaste la cartera y no existe una factura nueva."
+        )
+        return
+
     if len(arguments) != 3 or arguments[2].lower() != "confirm-unpaid":
         await update.message.reply_text(
             "Uso: /paymentrecover <member-id> <AAAA-MM> confirm-unpaid"
