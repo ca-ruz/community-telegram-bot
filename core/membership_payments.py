@@ -241,6 +241,16 @@ def _normalize_payment_invoice(raw_invoice):
         "expires_at": _normalize_invoice_integer(raw_invoice.get("expires_at")),
         "state": state,
         "expiry_confirmed": raw_invoice.get("expiry_confirmed") is True,
+        "replaces_payment_hash": (
+            str(raw_invoice["replaces_payment_hash"])
+            if raw_invoice.get("replaces_payment_hash")
+            else None
+        ),
+        "replaced_by_payment_hash": (
+            str(raw_invoice["replaced_by_payment_hash"])
+            if raw_invoice.get("replaced_by_payment_hash")
+            else None
+        ),
         "settled_at": settled_at,
         "last_checked_at": last_checked_at,
         "pricing_snapshot": pricing_snapshot,
@@ -642,6 +652,7 @@ def record_payment_invoice(
     created_at=None,
     pricing_snapshot=None,
     expiry_seconds=None,
+    replaces_payment_hash=None,
 ):
     """Attach one invoice to a member-period while preventing active duplicates."""
     normalized_state = migrate_payment_state(payment_state)
@@ -663,6 +674,8 @@ def record_payment_invoice(
         pricing_snapshot=pricing_snapshot,
         expiry_seconds=expiry_seconds,
     )
+    if replaces_payment_hash is not None:
+        invoice_record["replaces_payment_hash"] = str(replaces_payment_hash)
     payment_hash = invoice_record["payment_hash"]
     invoices = _normalize_payment_invoices(member_record.get("payment_invoices"))
     if payment_hash in invoices:
@@ -688,6 +701,104 @@ def record_payment_invoice(
     invoices[payment_hash] = invoice_record
     member_record["payment_invoices"] = invoices
     member_record["active_invoice_payment_hash"] = payment_hash
+    return normalized_state
+
+
+def record_replacement_payment_invoice(
+    payment_state,
+    period,
+    member_id,
+    expired_payment_hash,
+    invoice,
+    created_at=None,
+    pricing_snapshot=None,
+    expiry_seconds=None,
+):
+    """Record one replacement only for a wallet-confirmed expired invoice."""
+    normalized_state = migrate_payment_state(payment_state)
+    period_key = _normalize_period_key(period)
+    member_key = str(member_id)
+    if period_key is None:
+        raise ValueError("A valid billing period is required.")
+
+    member_record = (
+        normalized_state["periods"].get(period_key, {})
+        .get("members", {})
+        .get(member_key)
+    )
+    if not isinstance(member_record, dict):
+        raise KeyError(f"Payment member does not exist: {member_key}")
+
+    old_payment_hash = str(expired_payment_hash)
+    invoices = _normalize_payment_invoices(member_record.get("payment_invoices"))
+    expired_invoice = invoices.get(old_payment_hash)
+    if (
+        expired_invoice is None
+        or expired_invoice["state"] != "expired"
+        or expired_invoice["expiry_confirmed"] is not True
+    ):
+        raise PaymentInvoiceConflict(
+            "A replacement requires explicit wallet confirmation of expiry."
+        )
+
+    replacement_hash = str(_invoice_field(invoice, "payment_hash", ""))
+    if not replacement_hash:
+        raise ValueError("Replacement invoice must include a payment hash.")
+    if replacement_hash == old_payment_hash:
+        raise PaymentInvoiceConflict("An invoice cannot replace itself.")
+
+    existing_replacement_hash = expired_invoice.get("replaced_by_payment_hash")
+    if existing_replacement_hash:
+        existing_replacement = invoices.get(existing_replacement_hash)
+        if (
+            existing_replacement_hash != replacement_hash
+            or existing_replacement is None
+            or existing_replacement.get("replaces_payment_hash") != old_payment_hash
+        ):
+            raise PaymentInvoiceConflict(
+                "A different or inconsistent replacement already exists."
+            )
+        return normalized_state
+    if replacement_hash in invoices:
+        raise PaymentInvoiceConflict(
+            "Replacement invoice already exists in this member-period history."
+        )
+
+    if member_record.get("status") == "paid" or any(
+        existing["state"] == "settled" for existing in invoices.values()
+    ):
+        raise PaymentInvoiceConflict(
+            f"Cannot replace an invoice for an already paid member: {member_key}"
+        )
+
+    other_active_hash = member_record.get("active_invoice_payment_hash")
+    other_active_invoice = (
+        invoices.get(str(other_active_hash)) if other_active_hash else None
+    )
+    if other_active_invoice and _invoice_needs_reconciliation(other_active_invoice):
+        raise PaymentInvoiceConflict(
+            f"An unresolved invoice already exists for member-period: {member_key}"
+        )
+
+    normalized_state = record_payment_invoice(
+        normalized_state,
+        period_key,
+        member_key,
+        invoice,
+        created_at=created_at,
+        pricing_snapshot=pricing_snapshot,
+        expiry_seconds=expiry_seconds,
+        replaces_payment_hash=old_payment_hash,
+    )
+    updated_member = normalized_state["periods"][period_key]["members"][
+        member_key
+    ]
+    updated_invoices = _normalize_payment_invoices(
+        updated_member.get("payment_invoices")
+    )
+    updated_invoices[old_payment_hash]["replaced_by_payment_hash"] = replacement_hash
+    updated_member["payment_invoices"] = updated_invoices
+    updated_member["active_invoice_payment_hash"] = replacement_hash
     return normalized_state
 
 
