@@ -308,6 +308,15 @@ CONFIG = {
     ),
     'PAYMENT_DELIVERY_MODE': os.getenv('PAYMENT_DELIVERY_MODE', 'off'),
     'PAYMENT_PILOT_MEMBER_IDS': os.getenv('PAYMENT_PILOT_MEMBER_IDS', ''),
+    'PAYMENT_SHEETS_SPREADSHEET_ID': parse_env_string(
+        'PAYMENT_SHEETS_SPREADSHEET_ID', ''
+    ),
+    'PAYMENT_SHEETS_WORKSHEET_NAME': parse_env_string(
+        'PAYMENT_SHEETS_WORKSHEET_NAME', ''
+    ),
+    'PAYMENT_SHEETS_CREDENTIALS_FILE': parse_env_string(
+        'PAYMENT_SHEETS_CREDENTIALS_FILE', 'google_calendar.json'
+    ),
     'EVENT_SAME_DAY_REMINDER_HOUR': parse_env_int('EVENT_SAME_DAY_REMINDER_HOUR', 13),
     'EVENT_MORNING_REMINDER_LEAD_HOURS': parse_env_int('EVENT_MORNING_REMINDER_LEAD_HOURS', 2),
     'REMINDERS_FILE': "data/sent_reminders.json",
